@@ -142,12 +142,22 @@ impl CertificateAuthority {
         let not_before = OffsetDateTime::now_utc() - Duration::seconds(NOT_BEFORE_OFFSET);
         params.not_before = not_before;
         params.not_after = not_before + Duration::seconds(TTL_SECS);
-        params
-            .distinguished_name
-            .push(DnType::CommonName, authority.host());
-        params
-            .subject_alt_names
-            .push(SanType::DnsName(Ia5String::try_from(authority.host())?));
+        let host = authority.host();
+        params.distinguished_name.push(DnType::CommonName, host);
+        // An IP host needs an IP SAN; a DNS SAN holding an IP does not validate.
+        let ip_host = host.trim_start_matches('[').trim_end_matches(']');
+        params.subject_alt_names.push(match ip_host.parse() {
+            Ok(ip) => SanType::IpAddress(ip),
+            Err(_) => SanType::DnsName(Ia5String::try_from(host)?),
+        });
+        // Usage extensions and an authority key id: Apple's TLS policy and older TLS stacks
+        // (e.g. LibreSSL 2.x) reject server certificates without them.
+        params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyEncipherment,
+        ];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.use_authority_key_identifier_extension = true;
 
         let cert = params.signed_by(&self.private_key, &self.ca_cert, &self.private_key)?;
         let cert_der = cert.der().clone();
