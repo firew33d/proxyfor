@@ -2,109 +2,385 @@
 extern crate log;
 
 use proxyfor::{
+    capture::CaptureLimits,
     cert::{init_ca, CertificateAuthority},
-    filter::parse_title_filters,
-    server::{PrintMode, ServerBuilder, WEB_PREFIX},
-    tui,
+    query::{Filter, LogDir, SearchOptions},
+    scope::Scope,
+    server::{ServerBuilder, DEFAULT_AGENT_HEADER},
+    store::Store,
 };
 
-use anyhow::{anyhow, Context, Result};
-use clap::Parser;
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
 use simplelog::{format_description, ConfigBuilder, LevelFilter, WriteLogger};
 use std::{
     fs,
-    io::{self, IsTerminal},
+    io::Write,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tokio::net::TcpListener;
 
 const CA_CERT_FILENAME: &str = "proxyfor-ca-cert.cer";
 const PRIVATE_KEY_FILENAME: &str = "proxyfor-key.pem";
+const LOG_DIR_ENV: &str = "PROXYFOR_LOG_DIR";
+const HOME_ENV: &str = "PROXYFOR_HOME";
+
+#[derive(Parser, Debug)]
+#[command(author, version, about = "Headless HTTP(S)/WS(S) logging proxy with a query CLI", long_about = None)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Run the proxy and log traffic to files
+    Serve(ServeArgs),
+    /// Query the traffic log (works without a running proxy)
+    Log(LogArgs),
+    /// Manage the CA certificate clients must trust for HTTPS
+    Ca {
+        #[command(subcommand)]
+        command: CaCommand,
+    },
+}
+
+#[derive(Args, Debug)]
+struct ServeArgs {
+    /// Listening ip and port address
+    #[arg(
+        short = 'l',
+        long,
+        value_name = "ADDR",
+        default_value = "127.0.0.1:8080"
+    )]
+    listen: String,
+    /// Folder to log traffic to (index.jsonl + raw/). Without it nothing is logged
+    #[arg(short = 'd', long, value_name = "DIR", env = LOG_DIR_ENV)]
+    log_dir: Option<PathBuf>,
+    /// Only log hosts matching this scope file (one pattern per line: host, *.host, !host)
+    #[arg(short = 's', long, value_name = "FILE")]
+    scope_file: Option<PathBuf>,
+    /// Log every host, even with a scope file
+    #[arg(long)]
+    log_all: bool,
+    /// Verify upstream TLS certificates (off by default so self-signed targets work)
+    #[arg(long)]
+    verify_upstream: bool,
+    /// Max stored bytes per request/response body
+    #[arg(long, value_name = "BYTES", default_value_t = 2 * 1024 * 1024)]
+    max_body: usize,
+    /// Also store response bodies of images, video, audio, fonts and archives
+    #[arg(long)]
+    log_media: bool,
+    /// Request header carrying the agent tag (removed before forwarding)
+    #[arg(long, value_name = "NAME", default_value = DEFAULT_AGENT_HEADER)]
+    agent_header: String,
+    /// Reverse proxy url: forward every request to this server instead
+    #[arg(value_name = "URL")]
+    reverse_proxy_url: Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct LogArgs {
+    /// Traffic log folder
+    #[arg(short = 'd', long, value_name = "DIR", env = LOG_DIR_ENV, default_value = "proxy", global = true)]
+    dir: PathBuf,
+    #[command(subcommand)]
+    command: LogCommand,
+}
+
+#[derive(Args, Debug, Clone)]
+struct FilterArgs {
+    /// Host globs, comma separated (e.g. api.acme.com,*.acme.com)
+    #[arg(long)]
+    host: Option<String>,
+    /// Path+query substring (case-insensitive), or /regex/
+    #[arg(long)]
+    path: Option<String>,
+    /// Methods, comma separated
+    #[arg(long)]
+    method: Option<String>,
+    /// Status: 200, 4xx, 500-599 (comma separated)
+    #[arg(long)]
+    status: Option<String>,
+    /// Response MIME prefix (e.g. application/json, text/)
+    #[arg(long)]
+    mime: Option<String>,
+    /// Agent tag (glob)
+    #[arg(long)]
+    agent: Option<String>,
+    /// Only since: 30s, 10m, 2h, 1d, or an RFC 3339 time
+    #[arg(long)]
+    since: Option<String>,
+    /// Only ids greater than this
+    #[arg(long, value_name = "ID")]
+    after_id: Option<u64>,
+    /// Query-string parameter name that must be present
+    #[arg(long)]
+    param: Option<String>,
+    /// Only exchanges with an error
+    #[arg(long)]
+    errors: bool,
+}
+
+impl From<FilterArgs> for Filter {
+    fn from(v: FilterArgs) -> Self {
+        Filter {
+            host: v.host,
+            path: v.path,
+            method: v.method,
+            status: v.status,
+            mime: v.mime,
+            agent: v.agent,
+            since: v.since,
+            after_id: v.after_id,
+            param: v.param,
+            errors: v.errors,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum LogCommand {
+    /// List the most recent exchanges matching the filters
+    List {
+        #[command(flatten)]
+        filter: FilterArgs,
+        /// Max rows (most recent kept)
+        #[arg(short = 'n', long, default_value_t = 50)]
+        limit: usize,
+        /// One short text row per exchange instead of JSON lines
+        #[arg(long)]
+        text: bool,
+    },
+    /// Search raw requests, responses and websocket messages
+    Search {
+        /// Text to find (case-insensitive), or a regex with --regex
+        pattern: String,
+        #[arg(short = 'E', long)]
+        regex: bool,
+        /// Case-sensitive matching
+        #[arg(long)]
+        case_sensitive: bool,
+        /// Where to search: req, res, ws or all
+        #[arg(long = "in", default_value = "all")]
+        part: String,
+        #[command(flatten)]
+        filter: FilterArgs,
+        /// Max exchanges returned (newest kept)
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+        /// Max snippets per part of an exchange
+        #[arg(long, default_value_t = 3)]
+        max_hits: usize,
+        /// Characters of context around each hit
+        #[arg(short = 'C', long, default_value_t = 60)]
+        context: usize,
+        #[arg(long)]
+        text: bool,
+    },
+    /// Show one exchange: raw request and response
+    Show {
+        id: u64,
+        /// Which part: req, res, ws or all
+        #[arg(long, default_value = "all")]
+        part: String,
+        /// Max body bytes shown
+        #[arg(long, default_value_t = 8192)]
+        max_body: usize,
+        /// Show whole bodies
+        #[arg(long)]
+        full: bool,
+        /// Markdown instead of JSON
+        #[arg(long)]
+        md: bool,
+    },
+    /// Rebuild an exchange's request as a curl command
+    Curl {
+        id: u64,
+        /// Send it through this proxy (adds -x URL -k)
+        #[arg(long, value_name = "URL")]
+        proxy: Option<String>,
+    },
+    /// Hosts seen, busiest first
+    Hosts {
+        #[command(flatten)]
+        filter: FilterArgs,
+        #[arg(long)]
+        text: bool,
+    },
+    /// Distinct endpoints (method, host, path) with counts, statuses and parameter names
+    Endpoints {
+        #[command(flatten)]
+        filter: FilterArgs,
+        #[arg(long)]
+        text: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum CaCommand {
+    /// Print or save the CA certificate (created on first use)
+    Export {
+        /// DER (binary) instead of PEM
+        #[arg(long)]
+        der: bool,
+        /// Write to this file instead of stdout
+        #[arg(short = 'o', long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Print the CA folder
+    Path,
+}
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
     let cli = Cli::parse();
+    let ret = match cli.command {
+        Command::Serve(args) => serve(args).await,
+        Command::Log(args) => run_log(args),
+        Command::Ca { command } => run_ca(command),
+    };
+    if let Err(err) = ret {
+        eprintln!("error: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn serve(args: ServeArgs) -> Result<()> {
     let config_dir = ensure_config_dir()?;
     setup_logger(&config_dir)?;
-    tokio_rustls::rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("Failed to install rustls crypto provider");
+    install_crypto_provider();
     let ca = setup_ca(&config_dir)?;
     let (ip, port) =
-        parse_addr(&cli.listen).ok_or_else(|| anyhow!("Invalid addr '{}'", cli.listen))?;
-    let addr = format!("{}:{}", ip, port);
-    let reverse_proxy_url = cli.reverse_proxy_url.map(sanitize_reverse_proxy_url);
-    let title_filters = parse_title_filters(&cli.filters)?;
-    let mime_filters: Vec<String> = cli.mime_filters.iter().map(|v| v.to_lowercase()).collect();
-    let listener = TcpListener::bind(SocketAddr::new(ip, port)).await?;
-    let is_tui = io::stdout().is_terminal() && (cli.tui || (!cli.dump && !cli.web));
-    let is_dump = cli.dump || (!is_tui && !cli.web);
-    let print_mode = if is_tui {
-        PrintMode::Nothing
-    } else if is_dump {
-        PrintMode::Markdown
-    } else {
-        PrintMode::Oneline
+        parse_addr(&args.listen).ok_or_else(|| anyhow!("Invalid addr '{}'", args.listen))?;
+    let scope = match (&args.scope_file, args.log_all) {
+        (Some(path), false) => Scope::load(path)?,
+        _ => Scope::all(),
+    };
+    let store = match &args.log_dir {
+        Some(dir) => Some(Arc::new(Store::open(dir)?)),
+        None => None,
     };
     let server = ServerBuilder::new(ca)
-        .reverse_proxy_url(reverse_proxy_url)
-        .title_filters(title_filters)
-        .mime_filters(mime_filters)
-        .web(cli.web)
-        .print_mode(print_mode)
-        .build();
-    let state = server.state();
+        .reverse_proxy_url(args.reverse_proxy_url.map(sanitize_reverse_proxy_url))
+        .store(store)
+        .scope(scope)
+        .limits(CaptureLimits {
+            max_body: args.max_body,
+            log_media: args.log_media,
+        })
+        .verify_upstream(args.verify_upstream)
+        .agent_header(&args.agent_header)
+        .build()?;
+    let listener = TcpListener::bind(SocketAddr::new(ip, port))
+        .await
+        .with_context(|| format!("Failed to listen on {ip}:{port}"))?;
     let stop_server = server.run(listener).await?;
+    let addr = format!("{ip}:{port}");
     info!("HTTP(S) proxy listening at {addr}");
-    if is_tui {
-        let addr = addr.clone();
-        tui::run(state, &addr).await.context("Failed to run TUI")?;
-    } else {
-        eprintln!("HTTP(S) proxy listening at {addr}");
-        if cli.web {
-            eprintln!(
-                "Web interface accessible at http://{}:{}{}/",
-                ip, port, WEB_PREFIX
-            );
-        }
-        shutdown_signal().await;
+    eprintln!("HTTP(S) proxy listening at {addr}");
+    match &args.log_dir {
+        Some(dir) => eprintln!("Logging traffic to {}", dir.display()),
+        None => eprintln!("No --log-dir: traffic is forwarded but not logged"),
     }
+    shutdown_signal().await;
     let _ = stop_server.send(());
     Ok(())
 }
 
-#[derive(Parser, Debug)]
-#[command(author, version, about, long_about = None)]
-struct Cli {
-    /// Listening ip and port address
-    #[clap(short = 'l', long, value_name = "ADDR", default_value = "0.0.0.0:8080")]
-    listen: String,
-    /// Only inspect http(s) traffic whose `{method} {uri}` matches the regex
-    #[clap(short = 'f', long, value_name = "REGEX")]
-    filters: Vec<String>,
-    /// Only inspect http(s) traffic whose content-type matches the value
-    #[clap(short = 'm', long, value_name = "VALUE")]
-    mime_filters: Vec<String>,
-    /// Enable user-friendly web interface
-    #[clap(short = 'W', long)]
-    web: bool,
-    /// Eenter TUI
-    #[clap(short = 'T', long)]
-    tui: bool,
-    /// Dump all traffics
-    #[clap(short = 'D', long)]
-    dump: bool,
-    /// Reverse proxy url
-    #[clap(value_name = "URL")]
-    reverse_proxy_url: Option<String>,
+fn run_log(args: LogArgs) -> Result<()> {
+    let dir = LogDir::new(&args.dir);
+    let out = match args.command {
+        LogCommand::List {
+            filter,
+            limit,
+            text,
+        } => dir.list(&filter.into(), limit, text)?,
+        LogCommand::Search {
+            pattern,
+            regex,
+            case_sensitive,
+            part,
+            filter,
+            limit,
+            max_hits,
+            context,
+            text,
+        } => {
+            let opts = SearchOptions {
+                regex,
+                ignore_case: !case_sensitive,
+                part,
+                limit,
+                max_hits,
+                context,
+                text,
+            };
+            dir.search(&pattern, &opts, &filter.into())?
+        }
+        LogCommand::Show {
+            id,
+            part,
+            max_body,
+            full,
+            md,
+        } => dir.show(id, &part, if full { 0 } else { max_body }, md)?,
+        LogCommand::Curl { id, proxy } => dir.curl(id, proxy.as_deref())?,
+        LogCommand::Hosts { filter, text } => dir.hosts(&filter.into(), text)?,
+        LogCommand::Endpoints { filter, text } => dir.endpoints(&filter.into(), text)?,
+    };
+    if !out.is_empty() {
+        println!("{out}");
+    }
+    Ok(())
+}
+
+fn run_ca(command: CaCommand) -> Result<()> {
+    let config_dir = ensure_config_dir()?;
+    match command {
+        CaCommand::Path => {
+            println!("{}", config_dir.display());
+        }
+        CaCommand::Export { der, output } => {
+            install_crypto_provider();
+            let ca = setup_ca(&config_dir)?;
+            let pem = ca.ca_cert_pem();
+            let data = if der {
+                pem_to_der(&pem)?
+            } else {
+                pem.into_bytes()
+            };
+            match output {
+                Some(path) => fs::write(&path, data)
+                    .with_context(|| format!("Failed to write '{}'", path.display()))?,
+                None => std::io::stdout().write_all(&data)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
+    let mut reader = std::io::Cursor::new(pem.as_bytes());
+    let cert = rustls_pemfile::certs(&mut reader).next();
+    match cert {
+        Some(Ok(cert)) => Ok(cert.to_vec()),
+        _ => bail!("Invalid CA certificate PEM"),
+    }
+}
+
+fn install_crypto_provider() {
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
 }
 
 fn setup_ca(config_dir: &Path) -> Result<CertificateAuthority> {
     let ca_cert_file = config_dir.join(CA_CERT_FILENAME);
     let private_key_file = config_dir.join(PRIVATE_KEY_FILENAME);
-    let ca = init_ca(&ca_cert_file, &private_key_file)?;
-    Ok(ca)
+    init_ca(&ca_cert_file, &private_key_file)
 }
 
 fn setup_logger(config_dir: &Path) -> Result<()> {
@@ -127,23 +403,26 @@ fn setup_logger(config_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// CA and process log folder: `$PROXYFOR_HOME`, else `~/.proxyfor`.
 fn ensure_config_dir() -> Result<PathBuf> {
-    let mut config_dir = dirs::home_dir().ok_or_else(|| anyhow!("No home dir"))?;
-    config_dir.push(".proxyfor");
-    if !config_dir.exists() {
-        fs::create_dir_all(&config_dir).map_err(|err| {
-            anyhow!(
-                "Failed to create config dir '{}', {err}",
-                config_dir.display()
-            )
-        })?;
-    }
+    let config_dir = match std::env::var_os(HOME_ENV) {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => dirs::home_dir()
+            .ok_or_else(|| anyhow!("No home dir"))?
+            .join(".proxyfor"),
+    };
+    fs::create_dir_all(&config_dir).map_err(|err| {
+        anyhow!(
+            "Failed to create config dir '{}', {err}",
+            config_dir.display()
+        )
+    })?;
     Ok(config_dir)
 }
 
 fn parse_addr(value: &str) -> Option<(IpAddr, u16)> {
     if let Ok(port) = value.parse() {
-        Some(("0.0.0.0".parse().unwrap(), port))
+        Some(("127.0.0.1".parse().unwrap(), port))
     } else if let Ok(ip) = value.parse() {
         Some((ip, 8080))
     } else if let Some((ip, port)) = value.rsplit_once(':') {
@@ -171,7 +450,20 @@ fn sanitize_reverse_proxy_url(url: String) -> String {
 }
 
 async fn shutdown_signal() {
-    tokio::signal::ctrl_c()
-        .await
-        .expect("Failed to install CTRL+C signal handler")
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("Failed to install CTRL+C signal handler")
+    };
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("Failed to install SIGTERM handler");
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    ctrl_c.await;
 }

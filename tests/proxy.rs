@@ -8,13 +8,13 @@ use crate::common::{
 use anyhow::Result;
 use async_http_proxy::http_connect_tokio;
 use futures_util::{SinkExt, StreamExt};
-use proxyfor::server::{PrintMode, ServerBuilder};
+use proxyfor::server::ServerBuilder;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 
 #[tokio::test]
 async fn test_http() -> Result<()> {
-    let (proxy_addr, stop_proxy) = start_proxy(false).await?;
+    let (proxy_addr, stop_proxy) = start_proxy().await?;
     let (server_addr, stop_server) = start_http_server().await?;
 
     let proxy_client = build_proxy_client(&proxy_addr.to_string())?;
@@ -34,7 +34,7 @@ async fn test_http() -> Result<()> {
 
 #[tokio::test]
 async fn test_websocket() -> Result<()> {
-    let (proxy_addr, stop_proxy) = start_proxy(false).await?;
+    let (proxy_addr, stop_proxy) = start_proxy().await?;
     let (server_addr, stop_server) = start_http_server().await?;
 
     let mut stream = TcpStream::connect(proxy_addr).await?;
@@ -71,9 +71,8 @@ async fn test_reverse_http() -> Result<()> {
 
     let ca = build_ca()?;
     let server = ServerBuilder::new(ca)
-        .print_mode(PrintMode::Nothing)
         .reverse_proxy_url(Some(format!("http://localhost:{}", server_addr.port())))
-        .build();
+        .build()?;
 
     let (proxy_addr, stop_proxy) = run_proxy_server(server).await?;
 
@@ -98,9 +97,8 @@ async fn test_reverse_websocket() -> Result<()> {
 
     let ca = build_ca()?;
     let server = ServerBuilder::new(ca)
-        .print_mode(PrintMode::Nothing)
         .reverse_proxy_url(Some(format!("http://localhost:{}", server_addr.port())))
-        .build();
+        .build()?;
 
     let (proxy_addr, stop_proxy) = run_proxy_server(server).await?;
 

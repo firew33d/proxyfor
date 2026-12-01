@@ -1,0 +1,789 @@
+//! Read side of the traffic log, behind `proxyfor log …`. Works on the files only, so it needs no
+//! running proxy. Output is JSON lines by default (one object per line), or short text rows.
+
+use crate::{
+    scope::host_matches,
+    store::{raw_path, read_index, IndexEntry, RAW_DIR},
+};
+
+use anyhow::{anyhow, bail, Context, Result};
+use fancy_regex::Regex;
+use serde_json::{json, Map, Value};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
+
+/// Filters shared by `list`, `search`, `hosts` and `endpoints`. Every set filter must match.
+#[derive(Debug, Default, Clone)]
+pub struct Filter {
+    /// Host globs, comma separated: `api.acme.com,*.acme.com`.
+    pub host: Option<String>,
+    /// Substring of path+query (case-insensitive), or `/regex/`.
+    pub path: Option<String>,
+    /// Methods, comma separated.
+    pub method: Option<String>,
+    /// `200`, `4xx`, `500-599`, comma separated.
+    pub status: Option<String>,
+    /// Response MIME prefix, e.g. `application/json` or `text/`.
+    pub mime: Option<String>,
+    /// Agent tag glob.
+    pub agent: Option<String>,
+    /// `30s`, `10m`, `2h`, `1d` ago, or an RFC 3339 time.
+    pub since: Option<String>,
+    /// Only ids greater than this.
+    pub after_id: Option<u64>,
+    /// Query-string parameter name that must be present.
+    pub param: Option<String>,
+    /// Only exchanges that recorded an error.
+    pub errors: bool,
+}
+
+struct CompiledFilter {
+    hosts: Vec<String>,
+    path: Option<TextMatcher>,
+    methods: Vec<String>,
+    statuses: Vec<(u16, u16)>,
+    mime: Option<String>,
+    agent: Option<String>,
+    since: Option<OffsetDateTime>,
+    after_id: Option<u64>,
+    param: Option<String>,
+    errors: bool,
+}
+
+impl Filter {
+    fn compile(&self) -> Result<CompiledFilter> {
+        let list = |v: &Option<String>| -> Vec<String> {
+            v.as_deref()
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        let statuses = list(&self.status)
+            .iter()
+            .map(|s| parse_status(s))
+            .collect::<Result<Vec<_>>>()?;
+        let path = match &self.path {
+            Some(p) => Some(
+                match p.strip_prefix('/').and_then(|v| v.strip_suffix('/')) {
+                    Some(re) if !re.is_empty() => TextMatcher::regex(re, true)?,
+                    _ => TextMatcher::plain(p, true),
+                },
+            ),
+            None => None,
+        };
+        let since = match &self.since {
+            Some(v) => Some(parse_since(v)?),
+            None => None,
+        };
+        Ok(CompiledFilter {
+            hosts: list(&self.host),
+            path,
+            methods: list(&self.method),
+            statuses,
+            mime: self.mime.as_ref().map(|v| v.to_lowercase()),
+            agent: self.agent.clone(),
+            since,
+            after_id: self.after_id,
+            param: self.param.clone(),
+            errors: self.errors,
+        })
+    }
+}
+
+impl CompiledFilter {
+    fn matches(&self, e: &IndexEntry) -> bool {
+        if !self.hosts.is_empty() && !self.hosts.iter().any(|p| host_matches(p, &e.host)) {
+            return false;
+        }
+        if let Some(m) = &self.path {
+            if m.find(&e.path).is_none() {
+                return false;
+            }
+        }
+        if !self.methods.is_empty()
+            && !self
+                .methods
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&e.method))
+        {
+            return false;
+        }
+        if !self.statuses.is_empty() {
+            let Some(status) = e.status else { return false };
+            if !self
+                .statuses
+                .iter()
+                .any(|(lo, hi)| (*lo..=*hi).contains(&status))
+            {
+                return false;
+            }
+        }
+        if let Some(mime) = &self.mime {
+            if !e.res_mime.starts_with(mime.as_str()) {
+                return false;
+            }
+        }
+        if let Some(agent) = &self.agent {
+            match &e.agent {
+                Some(a) if host_matches(&agent.to_lowercase(), &a.to_lowercase()) => {}
+                _ => return false,
+            }
+        }
+        if let Some(since) = self.since {
+            match OffsetDateTime::parse(&e.ts, &Rfc3339) {
+                Ok(ts) if ts >= since => {}
+                _ => return false,
+            }
+        }
+        if let Some(after) = self.after_id {
+            if e.id <= after {
+                return false;
+            }
+        }
+        if let Some(param) = &self.param {
+            let has = url::Url::parse(&e.url)
+                .map(|u| u.query_pairs().any(|(k, _)| k == param.as_str()))
+                .unwrap_or(false);
+            if !has {
+                return false;
+            }
+        }
+        if self.errors && e.error.is_none() {
+            return false;
+        }
+        true
+    }
+}
+
+fn parse_status(s: &str) -> Result<(u16, u16)> {
+    let bad = || anyhow!("Invalid status filter '{s}' (use 200, 4xx or 400-499)");
+    if let Some(class) = s.strip_suffix("xx") {
+        let c: u16 = class.parse().map_err(|_| bad())?;
+        return Ok((c * 100, c * 100 + 99));
+    }
+    if let Some((lo, hi)) = s.split_once('-') {
+        return Ok((
+            lo.parse().map_err(|_| bad())?,
+            hi.parse().map_err(|_| bad())?,
+        ));
+    }
+    let v: u16 = s.parse().map_err(|_| bad())?;
+    Ok((v, v))
+}
+
+fn parse_since(v: &str) -> Result<OffsetDateTime> {
+    if let Ok(ts) = OffsetDateTime::parse(v, &Rfc3339) {
+        return Ok(ts);
+    }
+    let bad = || anyhow!("Invalid --since '{v}' (use 30s, 10m, 2h, 1d or an RFC 3339 time)");
+    let (num, unit) = v.split_at(v.len().saturating_sub(1));
+    let n: i64 = num.parse().map_err(|_| bad())?;
+    let d = match unit {
+        "s" => Duration::seconds(n),
+        "m" => Duration::minutes(n),
+        "h" => Duration::hours(n),
+        "d" => Duration::days(n),
+        _ => return Err(bad()),
+    };
+    Ok(OffsetDateTime::now_utc() - d)
+}
+
+/// Plain (substring) or regex matcher over text.
+pub enum TextMatcher {
+    Plain { needle: String, ignore_case: bool },
+    Regex(Regex),
+}
+
+impl TextMatcher {
+    pub fn plain(needle: &str, ignore_case: bool) -> Self {
+        let needle = if ignore_case {
+            needle.to_ascii_lowercase()
+        } else {
+            needle.to_string()
+        };
+        Self::Plain {
+            needle,
+            ignore_case,
+        }
+    }
+
+    pub fn regex(pattern: &str, ignore_case: bool) -> Result<Self> {
+        let pattern = if ignore_case {
+            format!("(?i){pattern}")
+        } else {
+            pattern.to_string()
+        };
+        Ok(Self::Regex(
+            Regex::new(&pattern).with_context(|| format!("Invalid regex '{pattern}'"))?,
+        ))
+    }
+
+    /// Byte range of the first match at or after `from`.
+    fn find_at(&self, text: &str, from: usize) -> Option<(usize, usize)> {
+        match self {
+            TextMatcher::Plain {
+                needle,
+                ignore_case,
+            } => {
+                if needle.is_empty() {
+                    return None;
+                }
+                let pos = if *ignore_case {
+                    // ASCII lowercasing keeps byte offsets identical.
+                    text[from..].to_ascii_lowercase().find(needle.as_str())
+                } else {
+                    text[from..].find(needle.as_str())
+                }?;
+                Some((from + pos, from + pos + needle.len()))
+            }
+            TextMatcher::Regex(re) => re
+                .find_from_pos(text, from)
+                .ok()
+                .flatten()
+                .filter(|m| m.end() > m.start())
+                .map(|m| (m.start(), m.end())),
+        }
+    }
+
+    fn find(&self, text: &str) -> Option<(usize, usize)> {
+        self.find_at(text, 0)
+    }
+}
+
+pub struct LogDir {
+    dir: PathBuf,
+}
+
+impl LogDir {
+    pub fn new(dir: impl AsRef<Path>) -> Self {
+        Self {
+            dir: dir.as_ref().to_path_buf(),
+        }
+    }
+
+    fn entries(&self, filter: &Filter) -> Result<Vec<IndexEntry>> {
+        let f = filter.compile()?;
+        Ok(read_index(&self.dir)?
+            .into_iter()
+            .filter(|e| f.matches(e))
+            .collect())
+    }
+
+    fn entry(&self, id: u64) -> Result<IndexEntry> {
+        read_index(&self.dir)?
+            .into_iter()
+            .find(|e| e.id == id)
+            .ok_or_else(|| anyhow!("No exchange with id {id}"))
+    }
+
+    fn raw_file(&self, id: u64, ext: &str) -> PathBuf {
+        raw_path(&self.dir.join(RAW_DIR), id, ext)
+    }
+
+    fn read_raw(&self, id: u64, ext: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.raw_file(id, ext)).ok()
+    }
+
+    /// The most recent `limit` matching exchanges, oldest first.
+    pub fn list(&self, filter: &Filter, limit: usize, text: bool) -> Result<String> {
+        let entries = self.entries(filter)?;
+        let start = entries.len().saturating_sub(limit);
+        let lines: Vec<String> = entries[start..]
+            .iter()
+            .map(|e| if text { entry_line(e) } else { to_json_line(e) })
+            .collect();
+        Ok(lines.join("\n"))
+    }
+
+    /// Search raw requests/responses. Scans newest first, returns up to `limit` exchanges
+    /// (oldest first), each with up to `max_hits` snippets per part.
+    pub fn search(&self, pattern: &str, opts: &SearchOptions, filter: &Filter) -> Result<String> {
+        let matcher = if opts.regex {
+            TextMatcher::regex(pattern, opts.ignore_case)?
+        } else {
+            TextMatcher::plain(pattern, opts.ignore_case)
+        };
+        let parts: &[&str] = match opts.part.as_str() {
+            "req" => &["req"],
+            "res" => &["res"],
+            "ws" => &["ws"],
+            "all" | "both" | "" => &["req", "res", "ws"],
+            other => bail!("Invalid --in '{other}' (use req, res, ws or all)"),
+        };
+        let mut results = vec![];
+        let entries = self.entries(filter)?;
+        for e in entries.iter().rev() {
+            if results.len() >= opts.limit {
+                break;
+            }
+            let mut hits = vec![];
+            for part in parts {
+                let Some(data) = self.read_raw(e.id, part) else {
+                    continue;
+                };
+                let text = String::from_utf8_lossy(&data);
+                let mut from = 0;
+                let mut n = 0;
+                while n < opts.max_hits {
+                    let Some((s, end)) = matcher.find_at(&text, from) else {
+                        break;
+                    };
+                    hits.push(json!({
+                        "in": part,
+                        "at": s,
+                        "snippet": snippet(&text, s, end, opts.context),
+                    }));
+                    from = end;
+                    n += 1;
+                }
+            }
+            if !hits.is_empty() {
+                results.push((e, hits));
+            }
+        }
+        results.reverse();
+        let lines: Vec<String> = results
+            .into_iter()
+            .map(|(e, hits)| {
+                if opts.text {
+                    let mut out = entry_line(e);
+                    for h in hits {
+                        out.push_str(&format!(
+                            "\n    [{}] {}",
+                            h["in"].as_str().unwrap_or_default(),
+                            h["snippet"].as_str().unwrap_or_default().replace('\n', "⏎")
+                        ));
+                    }
+                    out
+                } else {
+                    json!({
+                        "id": e.id,
+                        "method": e.method,
+                        "url": e.url,
+                        "status": e.status,
+                        "agent": e.agent,
+                        "hits": hits,
+                    })
+                    .to_string()
+                }
+            })
+            .collect();
+        Ok(lines.join("\n"))
+    }
+
+    /// One exchange in full. Bodies are cut at `max_body` bytes unless `max_body` is 0.
+    pub fn show(&self, id: u64, part: &str, max_body: usize, md: bool) -> Result<String> {
+        let e = self.entry(id)?;
+        let want = |p: &str| part == "all" || part == "both" || part == p;
+        let req = if want("req") {
+            self.read_raw(id, "req").map(|d| render_raw(&d, max_body))
+        } else {
+            None
+        };
+        let res = if want("res") {
+            self.read_raw(id, "res").map(|d| render_raw(&d, max_body))
+        } else {
+            None
+        };
+        let ws: Vec<Value> = if e.ws && want("ws") {
+            self.read_raw(id, "ws")
+                .map(|d| {
+                    String::from_utf8_lossy(&d)
+                        .lines()
+                        .filter_map(|l| serde_json::from_str(l).ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
+        let mut files = Map::new();
+        for ext in ["req", "res", "ws"] {
+            let path = self.raw_file(id, ext);
+            if path.exists() {
+                files.insert(ext.into(), json!(path.display().to_string()));
+            }
+        }
+
+        if md {
+            let mut out = format!("# {} {} {}\n\n", e.id, e.method, e.url,);
+            out.push_str(&format!(
+                "status: {} · {} · {}ms{}{}\n",
+                e.status
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                e.ts,
+                e.ms.unwrap_or_default(),
+                e.agent
+                    .as_ref()
+                    .map(|a| format!(" · agent: {a}"))
+                    .unwrap_or_default(),
+                e.res_skipped
+                    .as_ref()
+                    .map(|s| format!(" · response body not stored ({s})"))
+                    .unwrap_or_default(),
+            ));
+            if let Some(err) = &e.error {
+                out.push_str(&format!("\nerror:\n```\n{err}\n```\n"));
+            }
+            if let Some(req) = req {
+                out.push_str(&format!(
+                    "\n## Request\n\n```http\n{}\n```\n",
+                    req.trim_end()
+                ));
+            }
+            if let Some(res) = res {
+                out.push_str(&format!(
+                    "\n## Response\n\n```http\n{}\n```\n",
+                    res.trim_end()
+                ));
+            }
+            if !ws.is_empty() {
+                out.push_str(&format!("\n## WebSocket messages ({})\n\n", ws.len()));
+                for m in &ws {
+                    out.push_str(&format!(
+                        "- {} {}: {}\n",
+                        m["dir"].as_str().unwrap_or("-"),
+                        m["type"].as_str().unwrap_or("-"),
+                        m["data"].as_str().unwrap_or_default()
+                    ));
+                }
+            }
+            if !files.is_empty() {
+                out.push_str("\nfiles:\n");
+                for (k, v) in &files {
+                    out.push_str(&format!("- {k}: {}\n", v.as_str().unwrap_or_default()));
+                }
+            }
+            return Ok(out);
+        }
+
+        let mut value = json!({ "entry": e, "files": files });
+        if let Some(req) = req {
+            value["request"] = json!(req);
+        }
+        if let Some(res) = res {
+            value["response"] = json!(res);
+        }
+        if !ws.is_empty() {
+            value["ws"] = json!(ws);
+        }
+        Ok(serde_json::to_string_pretty(&value)?)
+    }
+
+    /// The request as a curl command, optionally sent through a proxy.
+    pub fn curl(&self, id: u64, proxy: Option<&str>) -> Result<String> {
+        let e = self.entry(id)?;
+        let data = self
+            .read_raw(id, "req")
+            .ok_or_else(|| anyhow!("No raw request stored for id {id}"))?;
+        let (head, body) = split_head(&data);
+        let head = String::from_utf8_lossy(head);
+        let q = |v: &str| shell_words::quote(v).to_string();
+
+        let mut out = format!("curl {}", q(&e.url));
+        if e.method != "GET" || !body.is_empty() {
+            out.push_str(&format!(" \\\n  -X {}", e.method));
+        }
+        let mut compressed = false;
+        for line in head.lines().skip(1) {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let lname = name.trim().to_lowercase();
+            match lname.as_str() {
+                "host" | "content-length" | "connection" | "proxy-connection"
+                | "transfer-encoding" => continue,
+                "accept-encoding" => {
+                    compressed = true;
+                    continue;
+                }
+                _ => {}
+            }
+            out.push_str(&format!(
+                " \\\n  -H {}",
+                q(&format!("{}: {}", name.trim(), value.trim()))
+            ));
+        }
+        if compressed {
+            out.push_str(" \\\n  --compressed");
+        }
+        if !body.is_empty() {
+            match std::str::from_utf8(body) {
+                Ok(text) => out.push_str(&format!(" \\\n  --data-raw {}", q(text))),
+                Err(_) => out.push_str(&format!(
+                    " \\\n  --data-binary @<(tail -c {} {})",
+                    body.len(),
+                    q(&self.raw_file(id, "req").display().to_string())
+                )),
+            }
+            if e.req_truncated {
+                out.push_str("\n# note: the stored request body was truncated");
+            }
+        }
+        if let Some(proxy) = proxy {
+            out.push_str(&format!(" \\\n  -x {} -k", q(proxy)));
+        }
+        Ok(out)
+    }
+
+    /// Hosts seen, busiest first.
+    pub fn hosts(&self, filter: &Filter, text: bool) -> Result<String> {
+        let mut map: BTreeMap<String, HostStats> = BTreeMap::new();
+        for e in self.entries(filter)? {
+            let v = map.entry(e.host.clone()).or_insert((
+                0,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                e.id,
+                e.id,
+            ));
+            v.0 += 1;
+            *v.1.entry(e.method.clone()).or_default() += 1;
+            *v.2.entry(status_class(e.status)).or_default() += 1;
+            v.3 = v.3.min(e.id);
+            v.4 = v.4.max(e.id);
+        }
+        let mut rows: Vec<_> = map.into_iter().collect();
+        rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0.cmp(&b.0)));
+        let lines: Vec<String> = rows
+            .into_iter()
+            .map(|(host, (count, methods, statuses, first, last))| {
+                if text {
+                    format!(
+                        "{count:>6}  {host}  {}  {}  ids {first}-{last}",
+                        fmt_counts(&methods),
+                        fmt_counts(&statuses)
+                    )
+                } else {
+                    json!({"host": host, "count": count, "methods": methods, "statuses": statuses, "first_id": first, "last_id": last}).to_string()
+                }
+            })
+            .collect();
+        Ok(lines.join("\n"))
+    }
+
+    /// Distinct `METHOD host path` (query stripped), with counts and sample ids.
+    pub fn endpoints(&self, filter: &Filter, text: bool) -> Result<String> {
+        let mut map: BTreeMap<(String, String, String), EndpointStats> = BTreeMap::new();
+        for e in self.entries(filter)? {
+            let (path, query) = match e.path.split_once('?') {
+                Some((p, q)) => (p.to_string(), Some(q.to_string())),
+                None => (e.path.clone(), None),
+            };
+            let v = map
+                .entry((e.host.clone(), path, e.method.clone()))
+                .or_insert((0, BTreeMap::new(), vec![], vec![]));
+            v.0 += 1;
+            *v.1.entry(
+                e.status
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "-".into()),
+            )
+            .or_default() += 1;
+            v.2.push(e.id);
+            if let Some(q) = query {
+                for pair in q.split('&') {
+                    let name = pair.split('=').next().unwrap_or_default().to_string();
+                    if !name.is_empty() && !v.3.contains(&name) {
+                        v.3.push(name);
+                    }
+                }
+            }
+        }
+        let lines: Vec<String> = map
+            .into_iter()
+            .map(|((host, path, method), (count, statuses, ids, params))| {
+                let recent: Vec<u64> = ids.iter().rev().take(3).rev().cloned().collect();
+                if text {
+                    format!(
+                        "{count:>5}  {method:<7} {host}{path}{}  {}  ids {}",
+                        if params.is_empty() { String::new() } else { format!("?{}", params.join("&")) },
+                        fmt_counts(&statuses),
+                        recent.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")
+                    )
+                } else {
+                    json!({"method": method, "host": host, "path": path, "params": params, "count": count, "statuses": statuses, "recent_ids": recent}).to_string()
+                }
+            })
+            .collect();
+        Ok(lines.join("\n"))
+    }
+}
+
+type Counts = BTreeMap<String, u64>;
+/// count, methods, status classes, first id, last id
+type HostStats = (u64, Counts, Counts, u64, u64);
+/// count, statuses, ids, query parameter names
+type EndpointStats = (u64, Counts, Vec<u64>, Vec<String>);
+
+pub struct SearchOptions {
+    pub regex: bool,
+    pub ignore_case: bool,
+    /// `req`, `res`, `ws` or `all`.
+    pub part: String,
+    pub limit: usize,
+    pub max_hits: usize,
+    /// Characters of context on each side of a hit.
+    pub context: usize,
+    pub text: bool,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            regex: false,
+            ignore_case: true,
+            part: "all".into(),
+            limit: 20,
+            max_hits: 3,
+            context: 60,
+            text: false,
+        }
+    }
+}
+
+fn to_json_line<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_string(v).unwrap_or_default()
+}
+
+fn entry_line(e: &IndexEntry) -> String {
+    let mut out = format!(
+        "{:>6} {} {:<7} {} {}",
+        e.id,
+        e.ts.get(11..19).unwrap_or(&e.ts),
+        e.method,
+        e.status
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "---".into()),
+        e.url
+    );
+    if !e.res_mime.is_empty() {
+        out.push_str(&format!("  {}", e.res_mime));
+    }
+    out.push_str(&format!("  {}", fmt_size(e.res_size)));
+    if let Some(a) = &e.agent {
+        out.push_str(&format!("  [{a}]"));
+    }
+    if e.ws {
+        out.push_str("  ws");
+    }
+    if e.error.is_some() {
+        out.push_str("  !error");
+    }
+    out
+}
+
+fn fmt_size(n: u64) -> String {
+    match n {
+        n if n >= 1024 * 1024 => format!("{:.1}MB", n as f64 / 1048576.0),
+        n if n >= 1024 => format!("{:.1}kB", n as f64 / 1024.0),
+        n => format!("{n}B"),
+    }
+}
+
+fn fmt_counts(map: &BTreeMap<String, u64>) -> String {
+    map.iter()
+        .map(|(k, v)| format!("{k}:{v}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn status_class(status: Option<u16>) -> String {
+    match status {
+        Some(s) => format!("{}xx", s / 100),
+        None => "error".into(),
+    }
+}
+
+fn split_head(data: &[u8]) -> (&[u8], &[u8]) {
+    match data.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(i) => (&data[..i], &data[i + 4..]),
+        None => (data, &[]),
+    }
+}
+
+/// Raw message as text: full headers, body cut at `max_body` (0 = no limit), binary summarised.
+fn render_raw(data: &[u8], max_body: usize) -> String {
+    let (head, body) = split_head(data);
+    let mut out = String::from_utf8_lossy(head).replace("\r\n", "\n");
+    out.push_str("\n\n");
+    if body.is_empty() {
+        return out;
+    }
+    let cut = if max_body == 0 {
+        body.len()
+    } else {
+        body.len().min(max_body)
+    };
+    match std::str::from_utf8(&body[..cut]).or_else(|e| {
+        // the cut may split a UTF-8 character
+        std::str::from_utf8(&body[..e.valid_up_to()]).map_err(|_| e)
+    }) {
+        Ok(text) if !text.is_empty() || cut == 0 => {
+            out.push_str(text);
+            if text.len() < body.len() {
+                out.push_str(&format!(
+                    "\n…[{} more bytes not shown; use --full or --max-body]",
+                    body.len() - text.len()
+                ));
+            }
+        }
+        _ => out.push_str(&format!("[binary body, {} bytes]", body.len())),
+    }
+    out
+}
+
+fn snippet(text: &str, start: usize, end: usize, context: usize) -> String {
+    let mut s = start.saturating_sub(context);
+    while !text.is_char_boundary(s) {
+        s -= 1;
+    }
+    let mut e = (end + context).min(text.len());
+    while !text.is_char_boundary(e) {
+        e += 1;
+    }
+    let mut out = String::new();
+    if s > 0 {
+        out.push('…');
+    }
+    out.push_str(&text[s..e]);
+    if e < text.len() {
+        out.push('…');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statuses() {
+        assert_eq!(parse_status("4xx").unwrap(), (400, 499));
+        assert_eq!(parse_status("200").unwrap(), (200, 200));
+        assert_eq!(parse_status("500-503").unwrap(), (500, 503));
+        assert!(parse_status("abc").is_err());
+    }
+
+    #[test]
+    fn raw_rendering() {
+        let raw = b"HTTP/1.1 200 OK\r\na: b\r\n\r\nhello world";
+        let out = render_raw(raw, 5);
+        assert!(out.starts_with("HTTP/1.1 200 OK\na: b\n\nhello"));
+        assert!(out.contains("6 more bytes"));
+        let out = render_raw(b"HTTP/1.1 200 OK\r\n\r\n\xff\xfe\x00", 0);
+        assert!(out.contains("[binary body, 3 bytes]"));
+    }
+
+    #[test]
+    fn plain_matcher_ignores_case() {
+        let m = TextMatcher::plain("TOKEN", true);
+        assert_eq!(m.find("x-api-token: 1"), Some((6, 11)));
+    }
+}

@@ -1,74 +1,74 @@
 use crate::{
+    capture::{
+        header_pairs, split_url, version_str, CaptureHandle, CaptureLimits, Exchange, ExchangeMeta,
+    },
     cert::CertificateAuthority,
-    filter::{is_match_title, is_match_type, TitleFilter},
     rewind::Rewind,
-    state::State,
-    traffic::{extract_mime, Traffic},
-    utils::*,
+    scope::Scope,
+    store::Store,
 };
 
-use anyhow::{anyhow, Context as _, Result};
+use anyhow::{anyhow, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
-use futures_util::{stream, Sink, SinkExt, Stream, StreamExt, TryStreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use http::{
     header::{
-        CACHE_CONTROL, CONNECTION, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH,
-        CONTENT_TYPE, PROXY_AUTHORIZATION,
+        CONNECTION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, HOST, PROXY_AUTHORIZATION,
     },
     uri::{Authority, Scheme},
-    HeaderValue,
+    HeaderMap, HeaderName, HeaderValue,
 };
-use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
+use http_body_util::{combinators::BoxBody, BodyExt, Full};
 use hyper::{
     body::{Body, Frame, Incoming},
-    header::HOST,
     service::service_fn,
     upgrade::Upgraded,
     Method, StatusCode, Uri,
 };
-use hyper_rustls::HttpsConnectorBuilder;
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_tungstenite::WebSocketStream;
 use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::{TokioExecutor, TokioIo},
 };
 use pin_project_lite::pin_project;
-use serde::Serialize;
+use serde_json::json;
 use std::{
     fs::File,
     io::Write,
-    path::PathBuf,
     pin::Pin,
-    process,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
     net::{TcpListener, TcpStream},
-    sync::{mpsc, oneshot},
+    sync::oneshot,
 };
 use tokio_graceful::Shutdown;
-use tokio_rustls::TlsAcceptor;
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_tungstenite::tungstenite;
+use tokio_rustls::{rustls, TlsAcceptor};
+use tokio_tungstenite::{tungstenite, Connector};
 
 pub const CERT_PREFIX: &str = "http://proxyfor.local/";
-pub const WEB_PREFIX: &str = "/__proxyfor__";
-const WEB_INDEX: &str = include_str!("../assets/index.html");
+pub const DEFAULT_AGENT_HEADER: &str = "x-cleave-agent";
 const CERT_INDEX: &str = include_str!("../assets/install-certificate.html");
+const MAX_AGENT_LEN: usize = 64;
 
 type Request = hyper::Request<Incoming>;
 type Response = hyper::Response<BoxBody<Bytes, anyhow::Error>>;
-type TrafficDoneSender = mpsc::UnboundedSender<(usize, u64)>;
+type ReqBody = BoxBody<Bytes, hyper::Error>;
+type UpstreamClient = Client<HttpsConnector<HttpConnector>, ReqBody>;
 
 pub struct ServerBuilder {
     ca: CertificateAuthority,
     reverse_proxy_url: Option<String>,
-    title_filters: Vec<TitleFilter>,
-    mime_filters: Vec<String>,
-    web: bool,
-    print_mode: PrintMode,
+    store: Option<Arc<Store>>,
+    scope: Scope,
+    limits: CaptureLimits,
+    verify_upstream: bool,
+    agent_header: String,
 }
 
 impl ServerBuilder {
@@ -76,10 +76,11 @@ impl ServerBuilder {
         Self {
             ca,
             reverse_proxy_url: None,
-            title_filters: vec![],
-            mime_filters: vec![],
-            web: false,
-            print_mode: PrintMode::Markdown,
+            store: None,
+            scope: Scope::all(),
+            limits: CaptureLimits::default(),
+            verify_upstream: false,
+            agent_header: DEFAULT_AGENT_HEADER.into(),
         }
     }
 
@@ -88,65 +89,74 @@ impl ServerBuilder {
         self
     }
 
-    pub fn title_filters(mut self, filters: Vec<TitleFilter>) -> Self {
-        self.title_filters = filters;
-        self
-    }
-    pub fn mime_filters(mut self, mime_filters: Vec<String>) -> Self {
-        self.mime_filters = mime_filters;
+    /// Where to log traffic. Without a store the proxy forwards but logs nothing.
+    pub fn store(mut self, store: Option<Arc<Store>>) -> Self {
+        self.store = store;
         self
     }
 
-    pub fn web(mut self, web: bool) -> Self {
-        self.web = web;
+    pub fn scope(mut self, scope: Scope) -> Self {
+        self.scope = scope;
         self
     }
 
-    pub fn print_mode(mut self, print_mode: PrintMode) -> Self {
-        self.print_mode = print_mode;
+    pub fn limits(mut self, limits: CaptureLimits) -> Self {
+        self.limits = limits;
         self
     }
 
-    pub fn build(self) -> Arc<Server> {
-        let temp_dir = std::env::temp_dir().join(format!("proxyfor-{}", process::id()));
+    pub fn verify_upstream(mut self, verify: bool) -> Self {
+        self.verify_upstream = verify;
+        self
+    }
+
+    pub fn agent_header(mut self, name: &str) -> Self {
+        self.agent_header = name.to_lowercase();
+        self
+    }
+
+    pub fn build(self) -> Result<Arc<Server>> {
+        let agent_header = HeaderName::from_bytes(self.agent_header.as_bytes())
+            .map_err(|_| anyhow!("Invalid agent header name '{}'", self.agent_header))?;
+        let (client, ws_connector) = build_upstream(self.verify_upstream);
         info!(
-            "reverse_proxy_url={:?}, title_filters={:?}, mime_filters={:?}, web={}, temp_dir={}",
+            "reverse_proxy_url={:?}, log_dir={:?}, scope={:?}, limits={:?}, verify_upstream={}",
             self.reverse_proxy_url,
-            self.title_filters,
-            self.mime_filters,
-            self.web,
-            temp_dir.display(),
+            self.store.as_ref().map(|v| v.dir().display().to_string()),
+            self.scope,
+            self.limits,
+            self.verify_upstream,
         );
-        Arc::new(Server {
+        Ok(Arc::new(Server {
             ca: self.ca,
             reverse_proxy_url: self.reverse_proxy_url,
-            title_filters: self.title_filters,
-            mime_filters: self.mime_filters,
-            web: self.web,
-            state: Arc::new(State::new(self.print_mode)),
-            temp_dir,
-        })
+            store: self.store,
+            scope: self.scope,
+            limits: self.limits,
+            agent_header,
+            client,
+            ws_connector,
+        }))
     }
 }
 
 pub struct Server {
     ca: CertificateAuthority,
     reverse_proxy_url: Option<String>,
-    title_filters: Vec<TitleFilter>,
-    mime_filters: Vec<String>,
-    web: bool,
-    state: Arc<State>,
-    temp_dir: PathBuf,
+    store: Option<Arc<Store>>,
+    scope: Scope,
+    limits: CaptureLimits,
+    agent_header: HeaderName,
+    /// One pooled client for every upstream request.
+    client: UpstreamClient,
+    /// TLS connector for upstream websockets (`None` = tungstenite's default, verifying).
+    ws_connector: Option<Connector>,
 }
 
 impl Server {
     pub async fn run(self: Arc<Self>, listener: TcpListener) -> Result<oneshot::Sender<()>> {
         info!("Starting HTTP(S) proxy server");
-        std::fs::create_dir_all(&self.temp_dir)
-            .with_context(|| format!("Failed to create temp dir '{}'", self.temp_dir.display()))?;
         let (stop_tx, stop_rx) = oneshot::channel();
-        let (traffic_done_tx, mut traffic_done_rx) = mpsc::unbounded_channel();
-        let server_cloned = self.clone();
         tokio::spawn(async move {
             let shutdown = Shutdown::new(async { stop_rx.await.unwrap_or_default() });
             let guard = shutdown.guard_weak();
@@ -157,13 +167,11 @@ impl Server {
                         let Ok((cnx, _)) = res else {
                             continue;
                         };
-
                         let stream = TokioIo::new(cnx);
-                        let traffic_done_tx = traffic_done_tx.clone();
-                        let server_cloned = server_cloned.clone();
+                        let server = self.clone();
                         shutdown.spawn_task(async move {
-                            let hyper_service = service_fn(move |request: hyper::Request<Incoming>| {
-                                server_cloned.clone().handle(request, traffic_done_tx.clone())
+                            let hyper_service = service_fn(move |request: Request| {
+                                server.clone().handle(request, None)
                             });
                             let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
                                 .serve_connection_with_upgrades(stream, hyper_service)
@@ -176,581 +184,348 @@ impl Server {
                 }
             }
         });
-        tokio::spawn(async move {
-            while let Some((gid, raw_size)) = traffic_done_rx.recv().await {
-                let state = self.state.clone();
-                tokio::spawn(async move {
-                    state.done_traffic(gid, raw_size).await;
-                });
-            }
-        });
         Ok(stop_tx)
     }
 
-    pub fn state(&self) -> Arc<State> {
-        self.state.clone()
-    }
-
+    /// `inherited_agent` is the agent tag of the CONNECT tunnel a request arrived through.
     async fn handle(
         self: Arc<Self>,
         req: Request,
-        traffic_done_tx: TrafficDoneSender,
+        inherited_agent: Option<String>,
     ) -> Result<Response, hyper::Error> {
         let req_uri = req.uri().to_string();
         let method = req.method().clone();
 
-        let uri = if !req_uri.starts_with('/') || req_uri.starts_with(WEB_PREFIX) {
+        let uri = if !req_uri.starts_with('/') {
             req_uri.clone()
         } else if let Some(base_url) = &self.reverse_proxy_url {
             format!("{base_url}{req_uri}")
         } else {
-            let mut res = Response::default();
-            *res.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-            set_res_body(&mut res, "No reserver proxy url");
-            return Ok(res);
+            return Ok(text_response(
+                StatusCode::BAD_REQUEST,
+                "proxyfor: this is a proxy; no reverse proxy url is set",
+            ));
         };
 
         let path = match uri.split_once('?') {
             Some((v, _)) => v,
             None => uri.as_str(),
         };
-
         if let Some(path) = path.strip_prefix(CERT_PREFIX) {
-            let mut res = Response::default();
-            if let Err(err) = self.handle_cert_index(&mut res, path).await {
-                *res.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-                set_res_body(&mut res, err);
-            };
-            return Ok(res);
-        } else if let Some(path) = path.strip_prefix(WEB_PREFIX) {
-            let mut res = Response::default();
-            if !self.web {
-                *res.status_mut() = StatusCode::BAD_REQUEST;
-                set_res_body(
-                    &mut res,
-                    "The web interface is disabled. To enable it, run the command with the `--web` flag.",
-                );
-                return Ok(res);
-            }
-            if method != Method::GET {
-                *res.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
-                return Ok(res);
-            }
-            set_cors_header(&mut res);
-            let ret = if path.is_empty() || path == "/" {
-                self.handle_web_index(&mut res).await
-            } else if path == "/subscribe/traffics" {
-                self.handle_subscribe_traffics(&mut res).await
-            } else if let Some(id) = path.strip_prefix("/subscribe/websocket/") {
-                self.handle_subscribe_websocket(&mut res, id).await
-            } else if path == "/traffics" {
-                let query = req.uri().query().unwrap_or_default();
-                self.handle_list_traffics(&mut res, query).await
-            } else if let Some(id) = path.strip_prefix("/traffic/") {
-                let query = req.uri().query().unwrap_or_default();
-                self.handle_get_traffic(&mut res, id, query).await
-            } else if let Some(path) = path.strip_prefix("/certificate/") {
-                self.handle_cert_index(&mut res, path).await
-            } else {
-                *res.status_mut() = StatusCode::NOT_FOUND;
-                return Ok(res);
-            };
-            if let Err(err) = ret {
-                *res.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-                set_res_body(&mut res, err);
-            }
-            return Ok(res);
+            return Ok(self.handle_cert_index(path));
         }
 
-        let mut traffic = Traffic::new(&uri, method.as_str());
-
-        traffic.check_match(is_match_title(
-            &self.title_filters,
-            &format!("{method} {uri}"),
-        ));
+        let agent = self
+            .agent_from_header(req.headers())
+            .or(inherited_agent)
+            .or_else(|| agent_from_proxy_auth(req.headers()));
 
         if method == Method::CONNECT {
-            traffic.check_match(!self.title_filters.is_empty() || !self.mime_filters.is_empty());
-            return self.handle_connect(req, traffic, traffic_done_tx);
+            return self.handle_connect(req, agent);
         }
 
-        traffic.set_req_headers(req.headers());
+        let exchange = self.start_exchange(&uri, &method, &req, agent.clone());
 
         if hyper_tungstenite::is_upgrade_request(&req) {
-            let uri: Uri = uri.parse().expect("Invalid uri");
-            return self
-                .handle_upgrade_websocket(req, uri, traffic, traffic_done_tx.clone())
-                .await;
+            let uri: Uri = match uri.parse() {
+                Ok(v) => v,
+                Err(err) => return Ok(self.upstream_error(exchange, format!("Invalid uri, {err}"))),
+            };
+            return Ok(self.handle_upgrade_websocket(req, uri, exchange));
         }
 
         let mut builder = hyper::Request::builder().uri(&uri).method(method.clone());
-
         for (key, value) in req.headers().iter() {
-            if matches!(key, &HOST | &CONNECTION | &PROXY_AUTHORIZATION) {
+            if self.is_proxy_only_header(key) || key == HOST {
                 continue;
             }
             builder = builder.header(key.clone(), value.clone());
         }
 
-        let req_body_file = if traffic.valid {
-            match self.req_body_file(&mut traffic) {
-                Ok(v) => Some(v),
-                Err(err) => {
-                    return self
-                        .internal_server_error(err, traffic, traffic_done_tx)
-                        .await;
-                }
-            }
-        } else {
-            None
-        };
-
-        let req_body = BodyWrapper::new(req.into_body(), req_body_file, None);
-
+        let capture = exchange.as_ref().map(|v| v.req_body.clone());
+        let req_body = BodyWrapper::new(req.into_body(), capture, None).boxed();
         let proxy_req = match builder.body(req_body) {
             Ok(v) => v,
+            Err(err) => return Ok(self.upstream_error(exchange, err)),
+        };
+
+        match self.client.request(proxy_req).await {
+            Ok(proxy_res) => Ok(self.process_proxy_res(proxy_res, exchange)),
             Err(err) => {
-                return self
-                    .internal_server_error(err, traffic, traffic_done_tx)
-                    .await;
+                let err = match std::error::Error::source(&err) {
+                    Some(source) => format!("{err}: {source}"),
+                    None => err.to_string(),
+                };
+                Ok(self.upstream_error(exchange, err))
             }
-        };
-
-        traffic.set_start_time();
-        let builder = Client::builder(TokioExecutor::new());
-        let proxy_res = if uri.starts_with("https://") {
-            builder
-                .build(
-                    HttpsConnectorBuilder::new()
-                        .with_webpki_roots()
-                        .https_only()
-                        .enable_all_versions()
-                        .build(),
-                )
-                .request(proxy_req)
-                .await
-        } else {
-            builder.build(HttpConnector::new()).request(proxy_req).await
-        };
-
-        let proxy_res = match proxy_res {
-            Ok(v) => v,
-            Err(err) => {
-                return self
-                    .internal_server_error(err, traffic, traffic_done_tx)
-                    .await;
-            }
-        };
-
-        self.process_proxy_res(proxy_res, traffic, traffic_done_tx)
-            .await
+        }
     }
 
-    async fn handle_cert_index(&self, res: &mut Response, path: &str) -> Result<()> {
+    /// Start logging an exchange, if there is a store and the host is in scope.
+    fn start_exchange(
+        &self,
+        uri: &str,
+        method: &Method,
+        req: &Request,
+        agent: Option<String>,
+    ) -> Option<Arc<Exchange>> {
+        let store = self.store.as_ref()?;
+        let (host, _) = split_url(uri);
+        if !self.scope.is_in_scope(&host) {
+            return None;
+        }
+        let req_headers = header_pairs(req.headers())
+            .into_iter()
+            .filter(|(k, _)| {
+                !k.eq_ignore_ascii_case(self.agent_header.as_str())
+                    && !k.eq_ignore_ascii_case(PROXY_AUTHORIZATION.as_str())
+            })
+            .collect();
+        Some(Exchange::new(
+            store.clone(),
+            self.limits,
+            ExchangeMeta {
+                agent,
+                method: method.to_string(),
+                url: uri.to_string(),
+                req_version: version_str(req.version()),
+                req_headers,
+                ..Default::default()
+            },
+        ))
+    }
+
+    /// Headers meant for the proxy that must not reach the upstream server.
+    fn is_proxy_only_header(&self, key: &HeaderName) -> bool {
+        key == CONNECTION
+            || key == PROXY_AUTHORIZATION
+            || key == self.agent_header
+            || key.as_str() == "proxy-connection"
+    }
+
+    fn agent_from_header(&self, headers: &HeaderMap) -> Option<String> {
+        headers
+            .get(&self.agent_header)
+            .and_then(|v| v.to_str().ok())
+            .and_then(clean_agent)
+    }
+
+    fn handle_cert_index(&self, path: &str) -> Response {
         if path.is_empty() {
-            set_res_body(res, CERT_INDEX);
+            let mut res = text_response(StatusCode::OK, CERT_INDEX);
             res.headers_mut().insert(
                 CONTENT_TYPE,
                 HeaderValue::from_static("text/html; charset=UTF-8"),
             );
+            res
         } else if path == "proxyfor-ca-cert.cer" || path == "proxyfor-ca-cert.pem" {
-            let body = self.ca.ca_cert_pem();
-            set_res_body(res, body);
+            let mut res = text_response(StatusCode::OK, self.ca.ca_cert_pem());
             res.headers_mut().insert(
                 CONTENT_TYPE,
                 HeaderValue::from_static("application/x-x509-ca-cert"),
             );
-            res.headers_mut().insert(
-                CONTENT_DISPOSITION,
-                HeaderValue::from_str(&format!(r#"attachment; filename="{path}""#))?,
-            );
-        } else {
-            *res.status_mut() = StatusCode::NOT_FOUND;
-        }
-        Ok(())
-    }
-
-    async fn handle_web_index(&self, res: &mut Response) -> Result<()> {
-        set_res_body(res, WEB_INDEX);
-        res.headers_mut().insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("text/html; charset=UTF-8"),
-        );
-        res.headers_mut()
-            .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        Ok(())
-    }
-
-    async fn handle_subscribe_traffics(&self, res: &mut Response) -> Result<()> {
-        let (init_data, receiver) = (
-            self.state.list_heads().await,
-            self.state.subscribe_traffics(),
-        );
-        let stream = BroadcastStream::new(receiver);
-        let stream = stream
-            .map_ok(|head| ndjson_frame(&head))
-            .map_err(|err| anyhow!("{err}"));
-        let body = if init_data.is_empty() {
-            BodyExt::boxed(StreamBody::new(stream))
-        } else {
-            let init_stream =
-                stream::iter(init_data.into_iter().map(|head| Ok(ndjson_frame(&head))));
-            let combined_stream = init_stream.chain(stream);
-            BodyExt::boxed(StreamBody::new(combined_stream))
-        };
-        *res.body_mut() = body;
-        res.headers_mut().insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/x-ndjson; charset=UTF-8"),
-        );
-        res.headers_mut()
-            .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        Ok(())
-    }
-
-    async fn handle_list_traffics(&self, res: &mut Response, format: &str) -> Result<()> {
-        let (data, content_type) = self.state.export_all_traffics(format).await?;
-        set_res_body(res, data);
-        res.headers_mut()
-            .insert(CONTENT_TYPE, HeaderValue::from_str(content_type)?);
-        res.headers_mut()
-            .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        Ok(())
-    }
-
-    async fn handle_get_traffic(&self, res: &mut Response, id: &str, format: &str) -> Result<()> {
-        let Ok(id) = id.parse() else {
-            *res.status_mut() = StatusCode::BAD_REQUEST;
-            set_res_body(res, "Invalid id");
-            return Ok(());
-        };
-        let (data, content_type) = self.state.export_traffic(id, format).await?;
-        set_res_body(res, data);
-        res.headers_mut()
-            .insert(CONTENT_TYPE, HeaderValue::from_str(content_type)?);
-        res.headers_mut()
-            .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        Ok(())
-    }
-
-    async fn handle_subscribe_websocket(&self, res: &mut Response, id: &str) -> Result<()> {
-        let Ok(id) = id.parse() else {
-            *res.status_mut() = StatusCode::BAD_REQUEST;
-            set_res_body(res, "Invalid id");
-            return Ok(());
-        };
-
-        let Some((messages, receiver)) = self.state.subscribe_websocket(id).await else {
-            *res.status_mut() = StatusCode::NOT_FOUND;
-            set_res_body(res, "Not found websocket");
-            return Ok(());
-        };
-
-        let stream = BroadcastStream::new(receiver);
-        let stream = stream.filter_map(move |v| async move {
-            match v {
-                Ok((id_, message)) => {
-                    if id_ != id {
-                        None
-                    } else {
-                        Some(Ok(ndjson_frame(&message)))
-                    }
-                }
-                Err(err) => Some(Err(anyhow!("{err}"))),
+            if let Ok(v) = HeaderValue::from_str(&format!(r#"attachment; filename="{path}""#)) {
+                res.headers_mut().insert(CONTENT_DISPOSITION, v);
             }
-        });
-
-        let body = if messages.is_empty() {
-            BodyExt::boxed(StreamBody::new(stream))
+            res
         } else {
-            let init_stream = stream::iter(
-                messages
-                    .into_iter()
-                    .map(|message| Ok(ndjson_frame(&message))),
-            );
-            let combined_stream = init_stream.chain(stream);
-            BodyExt::boxed(StreamBody::new(combined_stream))
-        };
-        *res.body_mut() = body;
-        res.headers_mut().insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/x-ndjson; charset=UTF-8"),
-        );
-        res.headers_mut()
-            .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        Ok(())
+            text_response(StatusCode::NOT_FOUND, "")
+        }
     }
 
-    async fn handle_upgrade_websocket(
+    fn handle_upgrade_websocket(
         self: Arc<Self>,
         req: Request,
         uri: Uri,
-        mut traffic: Traffic,
-        traffic_done_tx: TrafficDoneSender,
-    ) -> Result<Response, hyper::Error> {
+        exchange: Option<Arc<Exchange>>,
+    ) -> Response {
+        if let Some(exchange) = &exchange {
+            exchange.meta.lock().unwrap_or_else(|e| e.into_inner()).ws = true;
+        }
         let mut req = {
             let (mut parts, _) = req.into_parts();
-
             parts.uri = {
                 let mut parts = uri.into_parts();
-
                 parts.scheme = if parts.scheme.unwrap_or(Scheme::HTTP) == Scheme::HTTP {
                     Some("ws".try_into().expect("Failed to convert scheme"))
                 } else {
                     Some("wss".try_into().expect("Failed to convert scheme"))
                 };
-
                 match Uri::from_parts(parts) {
                     Ok(uri) => uri,
                     Err(err) => {
-                        return self
-                            .internal_server_error(
-                                format!("Invalid uri, {err}"),
-                                traffic,
-                                traffic_done_tx,
-                            )
-                            .await;
+                        return self.upstream_error(exchange, format!("Invalid uri, {err}"))
                     }
                 }
             };
-
+            let proxy_only: Vec<HeaderName> = parts
+                .headers
+                .keys()
+                .filter(|k| self.is_proxy_only_header(k) && *k != CONNECTION)
+                .cloned()
+                .collect();
+            for key in proxy_only {
+                parts.headers.remove(key);
+            }
             hyper::Request::from_parts(parts, ())
         };
 
-        traffic.set_start_time();
         match hyper_tungstenite::upgrade(&mut req, None) {
             Ok((proxy_res, websocket)) => {
-                let id = self.state.new_websocket().await;
-                traffic.set_websocket_id(id);
-
                 let server = self.clone();
-                let fut = async move {
-                    match websocket.await {
-                        Ok(ws) => {
-                            let server_cloned = server.clone();
-                            if let Err(err) = server_cloned.handle_websocket(ws, req, id).await {
-                                server
-                                    .state
-                                    .add_websocket_error(
-                                        id,
-                                        format!("Failed to handle WebSocket: {}", err),
-                                    )
-                                    .await;
-                            }
-                        }
-                        Err(err) => {
-                            server
-                                .state
-                                .add_websocket_error(
-                                    id,
-                                    format!("Failed to upgrade to WebSocket: {}", err),
-                                )
-                                .await;
-                        }
+                let ws_log = exchange
+                    .as_ref()
+                    .and_then(|ex| WsLog::open(ex, self.limits.max_body));
+                tokio::spawn(async move {
+                    let result = match websocket.await {
+                        Ok(ws) => server.handle_websocket(ws, req, ws_log.clone()).await,
+                        Err(err) => Err(anyhow!("Failed to upgrade to WebSocket: {err}")),
+                    };
+                    if let (Err(err), Some(log)) = (result, ws_log) {
+                        log.error(&err.to_string());
                     }
-                };
-
-                tokio::spawn(fut);
-                self.process_proxy_res(proxy_res, traffic, traffic_done_tx)
-                    .await
+                });
+                self.process_proxy_res(proxy_res, exchange)
             }
             Err(err) => {
-                self.internal_server_error(
-                    format!("Failed to upgrade to websocket, {err}"),
-                    traffic,
-                    traffic_done_tx,
-                )
-                .await
+                self.upstream_error(exchange, format!("Failed to upgrade to websocket, {err}"))
             }
         }
     }
 
     async fn handle_websocket(
         self: Arc<Self>,
-        client_to_server_socket: WebSocketStream<TokioIo<Upgraded>>,
+        client_socket: WebSocketStream<TokioIo<Upgraded>>,
         req: hyper::Request<()>,
-        id: usize,
+        ws_log: Option<WsLog>,
     ) -> Result<()> {
-        let (server_to_client_socket, _) = tokio_tungstenite::connect_async(req).await?;
+        let (server_socket, _) = tokio_tungstenite::connect_async_tls_with_config(
+            req,
+            None,
+            false,
+            self.ws_connector.clone(),
+        )
+        .await?;
 
-        let (to_client_sink, from_client_stream) = client_to_server_socket.split();
-        let (to_server_sink, from_server_stream) = server_to_client_socket.split();
+        let (to_client_sink, from_client_stream) = client_socket.split();
+        let (to_server_sink, from_server_stream) = server_socket.split();
 
-        let server = self.clone();
+        let log = ws_log.clone();
         tokio::spawn(async move {
-            server
-                .handle_websocket_message(from_client_stream, to_server_sink, id, false)
-                .await
+            relay_websocket(from_client_stream, to_server_sink, log, false).await
         });
-
         tokio::spawn(async move {
-            self.handle_websocket_message(from_server_stream, to_client_sink, id, true)
-                .await
+            relay_websocket(from_server_stream, to_client_sink, ws_log, true).await
         });
-
         Ok(())
-    }
-
-    async fn handle_websocket_message(
-        &self,
-        mut stream: impl Stream<Item = Result<tungstenite::Message, tungstenite::Error>>
-            + Unpin
-            + Send
-            + 'static,
-        mut sink: impl Sink<tungstenite::Message, Error = tungstenite::Error> + Unpin + Send + 'static,
-        id: usize,
-        server_to_client: bool,
-    ) {
-        while let Some(message) = stream.next().await {
-            match message {
-                Ok(message) => {
-                    self.state
-                        .add_websocket_message(id, &message, server_to_client)
-                        .await;
-                    if let Err(err) = sink.send(message).await {
-                        if !ignore_tungstenite_error(&err) {
-                            self.state
-                                .add_websocket_error(id, format!("Websocket close error: {err}"))
-                                .await
-                        }
-                    }
-                }
-                Err(err) => {
-                    if ignore_tungstenite_error(&err) {
-                        self.state
-                            .add_websocket_error(id, "Closed".to_string())
-                            .await;
-                    } else {
-                        self.state
-                            .add_websocket_error(id, format!("Websocket message error: {err}"))
-                            .await;
-                    }
-                    if let Err(err) = sink.send(tungstenite::Message::Close(None)).await {
-                        if !ignore_tungstenite_error(&err) {
-                            self.state
-                                .add_websocket_error(id, format!("Websocket close error: {err}"))
-                                .await
-                        }
-                    };
-
-                    break;
-                }
-            }
-        }
     }
 
     fn handle_connect(
         self: Arc<Self>,
         mut req: Request,
-        mut traffic: Traffic,
-        traffic_done_tx: TrafficDoneSender,
+        agent: Option<String>,
     ) -> Result<Response, hyper::Error> {
-        let mut res = Response::default();
         let authority = match req.uri().authority().cloned() {
             Some(authority) => authority,
-            None => {
-                *res.status_mut() = StatusCode::BAD_REQUEST;
-                return Ok(res);
-            }
+            None => return Ok(text_response(StatusCode::BAD_REQUEST, "")),
         };
-        let server = self.clone();
         let fut = async move {
+            let mut errors: Vec<String> = vec![];
             match hyper::upgrade::on(&mut req).await {
                 Ok(upgraded) => {
                     let mut upgraded = TokioIo::new(upgraded);
-
                     let mut buffer = [0; 4];
                     let bytes_read = match upgraded.read_exact(&mut buffer).await {
                         Ok(bytes_read) => bytes_read,
                         Err(err) => {
-                            traffic.add_error(format!(
-                                "Failed to read from upgraded connection: {err}"
-                            ));
+                            debug!("CONNECT {authority}: no data from client: {err}");
                             return;
                         }
                     };
-
-                    let mut upgraded = Rewind::new_buffered(
+                    let upgraded = Rewind::new_buffered(
                         upgraded,
                         bytes::Bytes::copy_from_slice(buffer[..bytes_read].as_ref()),
                     );
 
-                    if buffer == *b"GET " {
+                    if looks_like_http(&buffer) {
                         if let Err(err) = self
+                            .clone()
                             .serve_connect_stream(
                                 upgraded,
                                 Scheme::HTTP,
-                                authority,
-                                traffic_done_tx,
+                                authority.clone(),
+                                agent.clone(),
                             )
                             .await
                         {
-                            traffic.add_error(format!("Websocket connect error: {err}"));
+                            errors.push(format!("HTTP connect error: {err}"));
                         }
                     } else if buffer[..2] == *b"\x16\x03" {
-                        let server_config = match self.ca.gen_server_config(&authority).await {
-                            Ok(server_config) => server_config,
-                            Err(err) => {
-                                traffic.add_error(format!("Failed to build server config: {err}"));
-                                return;
-                            }
-                        };
-
-                        let stream = match TlsAcceptor::from(server_config).accept(upgraded).await {
-                            Ok(stream) => stream,
-                            Err(err) => {
-                                traffic.add_error(format!(
-                                    "Failed to establish TLS Connection: {err}"
-                                ));
-                                return;
-                            }
-                        };
-
-                        if let Err(err) = self
-                            .serve_connect_stream(stream, Scheme::HTTPS, authority, traffic_done_tx)
-                            .await
-                        {
-                            if !err
-                                .to_string()
-                                .starts_with("error shutting down connection")
-                            {
-                                traffic.add_error(format!("HTTPS connect error: {err}"));
-                            }
+                        match self.ca.gen_server_config(&authority).await {
+                            Ok(server_config) => match TlsAcceptor::from(server_config).accept(upgraded).await {
+                                Ok(stream) => {
+                                    if let Err(err) = self
+                                        .clone()
+                                        .serve_connect_stream(stream, Scheme::HTTPS, authority.clone(), agent.clone())
+                                        .await
+                                    {
+                                        if !err.to_string().starts_with("error shutting down connection") {
+                                            errors.push(format!("HTTPS connect error: {err}"));
+                                        }
+                                    }
+                                }
+                                Err(err) => errors.push(format!(
+                                    "Failed to establish TLS connection with the client (does it trust the proxyfor CA, or pin certificates?): {err}"
+                                )),
+                            },
+                            Err(err) => errors.push(format!("Failed to build server config: {err}")),
                         }
                     } else {
-                        traffic.add_error(format!(
-                            "Unknown protocol, read '{:02X?}' from upgraded connection",
-                            &buffer[..bytes_read]
-                        ));
-
-                        let mut server = match TcpStream::connect(authority.as_str()).await {
-                            Ok(server) => server,
-                            Err(err) => {
-                                traffic
-                                    .add_error(format! {"Failed to connect to {authority}: {err}"});
-                                return;
+                        // Unknown protocol: tunnel it untouched.
+                        let mut upgraded = upgraded;
+                        match TcpStream::connect(authority.as_str()).await {
+                            Ok(mut server) => {
+                                if let Err(err) =
+                                    tokio::io::copy_bidirectional(&mut upgraded, &mut server).await
+                                {
+                                    debug!("Tunnel to {authority} ended: {err}");
+                                }
                             }
-                        };
-
-                        if let Err(err) =
-                            tokio::io::copy_bidirectional(&mut upgraded, &mut server).await
-                        {
-                            traffic.add_error(format!(
-                                "Failed to tunnel unknown protocol to {}: {}",
-                                authority, err
-                            ));
+                            Err(err) => {
+                                errors.push(format!("Failed to connect to {authority}: {err}"))
+                            }
                         }
                     }
                 }
-                Err(err) => {
-                    traffic.add_error(format!("Upgrade error: {err}"));
-                }
+                Err(err) => errors.push(format!("Upgrade error: {err}")),
             };
-            server.state.add_traffic(traffic).await;
+            if !errors.is_empty() {
+                self.log_connect_error(&authority, agent, errors.join("\n"));
+            }
         };
-
         tokio::spawn(fut);
         Ok(Response::default())
+    }
+
+    /// A CONNECT tunnel that failed (TLS handshake, unreachable host) is logged as its own entry.
+    fn log_connect_error(&self, authority: &Authority, agent: Option<String>, error: String) {
+        let Some(store) = &self.store else { return };
+        if !self.scope.is_in_scope(authority.host()) {
+            return;
+        }
+        let exchange = Exchange::new(
+            store.clone(),
+            self.limits,
+            ExchangeMeta {
+                agent,
+                method: "CONNECT".into(),
+                url: format!("https://{authority}"),
+                req_version: "HTTP/1.1".into(),
+                ..Default::default()
+            },
+        );
+        exchange.add_error(error);
+        exchange.finish();
     }
 
     async fn serve_connect_stream<I>(
@@ -758,27 +533,24 @@ impl Server {
         stream: I,
         scheme: Scheme,
         authority: Authority,
-        traffic_done_tx: TrafficDoneSender,
+        agent: Option<String>,
     ) -> Result<(), Box<dyn std::error::Error + Sync + Send>>
     where
         I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let service = service_fn(|mut req| {
+        let service = service_fn(|mut req: Request| {
             if req.version() == hyper::Version::HTTP_10 || req.version() == hyper::Version::HTTP_11
             {
                 let (mut parts, body) = req.into_parts();
-
                 parts.uri = {
                     let mut parts = parts.uri.into_parts();
                     parts.scheme = Some(scheme.clone());
                     parts.authority = Some(authority.clone());
                     Uri::from_parts(parts).expect("Failed to build URI")
                 };
-
                 req = Request::from_parts(parts, body);
             };
-
-            self.clone().handle(req, traffic_done_tx.clone())
+            self.clone().handle(req, agent.clone())
         });
 
         hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
@@ -786,161 +558,317 @@ impl Server {
             .await
     }
 
-    async fn process_proxy_res<T: Body<Data = Bytes> + Send + Sync + 'static>(
+    fn process_proxy_res<T>(
         &self,
         proxy_res: hyper::Response<T>,
-        mut traffic: Traffic,
-        traffic_done_tx: TrafficDoneSender,
-    ) -> Result<Response, hyper::Error> {
-        let proxy_res = {
-            let (parts, body) = proxy_res.into_parts();
-            Response::from_parts(parts, body.map_err(|_| anyhow!("Invalid response")).boxed())
-        };
-
-        let proxy_res_version = proxy_res.version();
-        let proxy_res_status = proxy_res.status();
-        let proxy_res_headers = proxy_res.headers().clone();
-
-        let content_type = proxy_res_headers
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default();
-
-        traffic.check_match(is_match_type(&self.mime_filters, content_type));
-
-        let mut res = Response::default();
-
-        let mut encoding = String::new();
-        for (key, value) in proxy_res_headers.iter() {
-            if key == CONTENT_ENCODING {
-                encoding = value.to_str().map(|v| v.to_string()).unwrap_or_default();
-            }
-            res.headers_mut().insert(key.clone(), value.clone());
+        exchange: Option<Arc<Exchange>>,
+    ) -> Response
+    where
+        T: Body<Data = Bytes> + Send + Sync + 'static,
+    {
+        let (parts, body) = proxy_res.into_parts();
+        if let Some(exchange) = &exchange {
+            exchange.set_response(parts.status, parts.version, &parts.headers);
         }
-
-        traffic
-            .set_res_status(proxy_res_status)
-            .set_http_version(&proxy_res_version)
-            .set_res_headers(&proxy_res_headers);
-
-        *res.status_mut() = proxy_res_status;
-
-        let res_body_file = if traffic.valid {
-            match self.res_body_file(&mut traffic, &encoding) {
-                Ok(v) => Some(v),
-                Err(err) => {
-                    return self
-                        .internal_server_error(err, traffic, traffic_done_tx)
-                        .await;
-                }
-            }
-        } else {
-            None
-        };
-
-        let res_body = BodyWrapper::new(
-            proxy_res.into_body(),
-            res_body_file,
-            Some((traffic.gid, traffic_done_tx)),
-        );
-
-        *res.body_mut() = BoxBody::new(res_body);
-
-        self.state.add_traffic(traffic).await;
-
-        Ok(res)
+        let body = body.map_err(|_| anyhow!("Invalid response")).boxed();
+        let capture = exchange.as_ref().map(|v| v.res_body.clone());
+        // `from_parts` keeps repeated headers such as several `set-cookie`.
+        Response::from_parts(
+            parts,
+            BoxBody::new(BodyWrapper::new(body, capture, exchange)),
+        )
     }
 
-    async fn internal_server_error<T: std::fmt::Display>(
+    fn upstream_error(
         &self,
-        error: T,
-        mut traffic: Traffic,
-        traffic_done_tx: TrafficDoneSender,
-    ) -> Result<Response, hyper::Error> {
-        let mut res = Response::default();
-        *res.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-
-        let gid = traffic.gid;
-        traffic.add_error(error.to_string());
-        self.state.add_traffic(traffic).await;
-        let _ = traffic_done_tx.send((gid, 0));
-
-        Ok(res)
-    }
-
-    fn req_body_file(&self, traffic: &mut Traffic) -> Result<File> {
-        let mime = extract_mime(&traffic.req_headers);
-        let ext_name = to_ext_name(mime);
-        let path = self
-            .temp_dir
-            .join(format!("{:05}-req{ext_name}", traffic.gid));
-        let file = File::create(&path).with_context(|| {
-            format!(
-                "Failed to create file '{}' to store request body",
-                path.display()
-            )
-        })?;
-        traffic.set_req_body_file(&path);
-        Ok(file)
-    }
-
-    fn res_body_file(&self, traffic: &mut Traffic, encoding: &str) -> Result<File> {
-        let mime = extract_mime(&traffic.res_headers);
-        let ext = to_ext_name(mime);
-        let encoding_ext = match ENCODING_EXTS.iter().find(|(v, _)| *v == encoding) {
-            Some((_, encoding_ext)) => encoding_ext,
-            None => "",
-        };
-        let path = self
-            .temp_dir
-            .join(format!("{:05}-res{ext}{encoding_ext}", traffic.gid));
-        let file = File::create(&path).with_context(|| {
-            format!(
-                "Failed to create file '{}' to store response body",
-                path.display()
-            )
-        })?;
-        traffic.set_res_body_file(&path);
-        Ok(file)
+        exchange: Option<Arc<Exchange>>,
+        error: impl std::fmt::Display,
+    ) -> Response {
+        let error = error.to_string();
+        warn!("Upstream error: {error}");
+        if let Some(exchange) = exchange {
+            exchange.add_error(&error);
+            exchange.finish();
+        }
+        text_response(StatusCode::BAD_GATEWAY, format!("proxyfor: {error}"))
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PrintMode {
-    Nothing,
-    Oneline,
-    #[default]
-    Markdown,
+/// Upstream HTTP client and websocket connector. Without verification, any upstream certificate
+/// is accepted (self-signed lab and internal targets).
+fn build_upstream(verify: bool) -> (UpstreamClient, Option<Connector>) {
+    let builder = HttpsConnectorBuilder::new();
+    if verify {
+        let https = builder
+            .with_webpki_roots()
+            .https_or_http()
+            .enable_all_versions()
+            .build();
+        (Client::builder(TokioExecutor::new()).build(https), None)
+    } else {
+        let tls = insecure_tls_config();
+        let https = builder
+            .with_tls_config((*tls).clone())
+            .https_or_http()
+            .enable_all_versions()
+            .build();
+        (
+            Client::builder(TokioExecutor::new()).build(https),
+            Some(Connector::Rustls(tls)),
+        )
+    }
+}
+
+fn insecure_tls_config() -> Arc<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .expect("Failed to set TLS protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
+        .with_no_client_auth();
+    Arc::new(config)
+}
+
+#[derive(Debug)]
+struct AcceptAnyCert(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// First bytes of a plain HTTP/1 request (sent through CONNECT without TLS).
+fn looks_like_http(buf: &[u8; 4]) -> bool {
+    matches!(
+        buf,
+        b"GET " | b"POST" | b"PUT " | b"HEAD" | b"DELE" | b"OPTI" | b"PATC" | b"TRAC"
+    )
+}
+
+/// Agent tag from `Proxy-Authorization: Basic base64(agent:anything)`, which curl and most HTTP
+/// clients send for a proxy url like `http://explorer-1:x@127.0.0.1:8080`.
+fn agent_from_proxy_auth(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(PROXY_AUTHORIZATION)?.to_str().ok()?;
+    let encoded = value
+        .strip_prefix("Basic ")
+        .or_else(|| value.strip_prefix("basic "))?;
+    let decoded = STANDARD.decode(encoded.trim()).ok()?;
+    let decoded = String::from_utf8(decoded).ok()?;
+    let user = decoded.split(':').next()?;
+    clean_agent(user)
+}
+
+fn clean_agent(value: &str) -> Option<String> {
+    let value: String = value
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_AGENT_LEN)
+        .collect();
+    (!value.is_empty()).then_some(value)
+}
+
+fn text_response(status: StatusCode, body: impl Into<String>) -> Response {
+    let body = Bytes::from(body.into());
+    let mut res = Response::new(
+        Full::new(body.clone())
+            .map_err(|err| anyhow!("{err}"))
+            .boxed(),
+    );
+    *res.status_mut() = status;
+    if let Ok(v) = HeaderValue::from_str(&body.len().to_string()) {
+        res.headers_mut().insert(CONTENT_LENGTH, v);
+    }
+    res
+}
+
+/// Appends websocket messages of one exchange to `raw/<id>.ws`, one JSON object per line.
+#[derive(Clone)]
+struct WsLog {
+    file: Arc<Mutex<File>>,
+    max: usize,
+}
+
+impl WsLog {
+    fn open(exchange: &Arc<Exchange>, max: usize) -> Option<Self> {
+        match exchange.store().open_ws(exchange.id) {
+            Ok(file) => Some(Self {
+                file: Arc::new(Mutex::new(file)),
+                max,
+            }),
+            Err(err) => {
+                error!("{err}");
+                None
+            }
+        }
+    }
+
+    fn write(&self, value: serde_json::Value) {
+        let mut line = value.to_string();
+        line.push('\n');
+        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = file.write_all(line.as_bytes());
+    }
+
+    fn message(&self, message: &tungstenite::Message, server_to_client: bool) {
+        let dir = if server_to_client { "s2c" } else { "c2s" };
+        let (kind, data, size) = match message {
+            tungstenite::Message::Text(text) => {
+                let text = text.as_str();
+                let cut = floor_char_boundary(text, self.max);
+                ("text", text[..cut].to_string(), text.len())
+            }
+            tungstenite::Message::Binary(bin) => (
+                "binary",
+                STANDARD.encode(&bin[..bin.len().min(self.max)]),
+                bin.len(),
+            ),
+            _ => return,
+        };
+        self.write(json!({
+            "ts": now(),
+            "dir": dir,
+            "type": kind,
+            "size": size,
+            "truncated": size > self.max,
+            "data": data,
+        }));
+    }
+
+    fn error(&self, error: &str) {
+        self.write(json!({ "ts": now(), "type": "error", "data": error }));
+    }
+}
+
+fn now() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_default()
+}
+
+fn floor_char_boundary(text: &str, max: usize) -> usize {
+    if text.len() <= max {
+        return text.len();
+    }
+    let mut i = max;
+    while !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+async fn relay_websocket(
+    mut stream: impl Stream<Item = Result<tungstenite::Message, tungstenite::Error>>
+        + Unpin
+        + Send
+        + 'static,
+    mut sink: impl Sink<tungstenite::Message, Error = tungstenite::Error> + Unpin + Send + 'static,
+    log: Option<WsLog>,
+    server_to_client: bool,
+) {
+    while let Some(message) = stream.next().await {
+        match message {
+            Ok(message) => {
+                if let Some(log) = &log {
+                    log.message(&message, server_to_client);
+                }
+                if let Err(err) = sink.send(message).await {
+                    if !ignore_tungstenite_error(&err) {
+                        if let Some(log) = &log {
+                            log.error(&format!("Websocket send error: {err}"));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                if !ignore_tungstenite_error(&err) {
+                    if let Some(log) = &log {
+                        log.error(&format!("Websocket message error: {err}"));
+                    }
+                }
+                let _ = sink.send(tungstenite::Message::Close(None)).await;
+                break;
+            }
+        }
+    }
+}
+
+fn ignore_tungstenite_error(err: &tungstenite::Error) -> bool {
+    matches!(
+        err,
+        tungstenite::Error::ConnectionClosed
+            | tungstenite::Error::AlreadyClosed
+            | tungstenite::Error::Protocol(
+                tungstenite::error::ProtocolError::ResetWithoutClosingHandshake
+            )
+    )
 }
 
 pin_project! {
+    /// Passes a body through unchanged while copying it into a capture buffer. When it carries
+    /// the exchange (response side), the exchange is written once the body ends or is dropped.
     pub struct BodyWrapper<B> {
         #[pin]
         inner: B,
-        file: Option<File>,
-        traffic_done: Option<(usize, TrafficDoneSender)>,
-        raw_size: u64,
+        capture: Option<CaptureHandle>,
+        exchange: Option<Arc<Exchange>>,
     }
     impl<B> PinnedDrop for BodyWrapper<B> {
         fn drop(this: Pin<&mut Self>) {
-            if let Some((gid, traffic_done_tx)) = this.traffic_done.as_ref() {
-                let _ = traffic_done_tx.send((*gid, this.raw_size));
+            if let Some(exchange) = this.exchange.as_ref() {
+                exchange.finish();
             }
         }
-     }
+    }
 }
 
 impl<B> BodyWrapper<B> {
-    pub fn new(
-        inner: B,
-        file: Option<File>,
-        traffic_done: Option<(usize, TrafficDoneSender)>,
-    ) -> Self {
+    pub fn new(inner: B, capture: Option<CaptureHandle>, exchange: Option<Arc<Exchange>>) -> Self {
         Self {
             inner,
-            file,
-            traffic_done,
-            raw_size: 0,
+            capture,
+            exchange,
         }
     }
 }
@@ -955,64 +883,30 @@ where
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        let mut this = self.project();
-        match Pin::new(&mut this.inner).poll_frame(cx) {
-            Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
-                Ok(data) => {
-                    if let Some(file) = this.file.as_mut() {
-                        let _ = file.write_all(&data);
-                    }
-                    *this.raw_size += data.len() as u64;
-                    Poll::Ready(Some(Ok(Frame::data(data))))
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.project();
+        match this.inner.poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let (Some(data), Some(capture)) = (frame.data_ref(), this.capture.as_ref()) {
+                    capture.lock().unwrap_or_else(|e| e.into_inner()).push(data);
                 }
-                Err(e) => Poll::Ready(Some(Ok(e))),
-            },
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(None) => {
+                if let Some(exchange) = this.exchange.as_ref() {
+                    exchange.finish();
+                }
+                Poll::Ready(None)
+            }
+            other => other,
         }
     }
-}
 
-fn set_res_body<T: std::fmt::Display>(res: &mut Response, body: T) {
-    let body = Bytes::from(body.to_string());
-    if let Ok(header_value) = HeaderValue::from_str(&body.len().to_string()) {
-        res.headers_mut().insert(CONTENT_LENGTH, header_value);
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
     }
-    *res.body_mut() = Full::new(body).map_err(|err| anyhow!("{err}")).boxed();
-}
 
-fn set_cors_header(res: &mut Response) {
-    res.headers_mut().insert(
-        hyper::header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        hyper::header::HeaderValue::from_static("*"),
-    );
-    res.headers_mut().insert(
-        hyper::header::ACCESS_CONTROL_ALLOW_METHODS,
-        hyper::header::HeaderValue::from_static("GET,POST,PUT,PATCH,DELETE"),
-    );
-    res.headers_mut().insert(
-        hyper::header::ACCESS_CONTROL_ALLOW_HEADERS,
-        hyper::header::HeaderValue::from_static("Content-Type,Authorization"),
-    );
-}
-
-fn ndjson_frame<T: Serialize>(head: &T) -> Frame<Bytes> {
-    let data = match serde_json::to_string(head) {
-        Ok(data) => format!("{data}\n"),
-        Err(_) => String::new(),
-    };
-    Frame::data(Bytes::from(data))
-}
-
-fn ignore_tungstenite_error(err: &tungstenite::Error) -> bool {
-    matches!(
-        err,
-        tungstenite::Error::ConnectionClosed
-            | tungstenite::Error::AlreadyClosed
-            | tungstenite::Error::Protocol(
-                tungstenite::error::ProtocolError::ResetWithoutClosingHandshake
-            )
-    )
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
 }

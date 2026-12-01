@@ -20,7 +20,7 @@ use hyper_util::{
 };
 use proxyfor::{
     cert::CertificateAuthority,
-    server::{PrintMode, Server, ServerBuilder},
+    server::{Server, ServerBuilder},
 };
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::time::timeout;
@@ -72,6 +72,22 @@ async fn test_server(req: Request<Incoming>) -> Result<Response<BoxBody<Bytes, a
                 .status(StatusCode::OK)
                 .body(BoxBody::new(stream_body))?;
             Ok(res)
+        }
+        (&Method::GET, "/cookies") => Ok(Response::builder()
+            .header("set-cookie", "a=1; Path=/")
+            .header("set-cookie", "b=2; Path=/")
+            .header(CONTENT_TYPE, "application/json")
+            .body(
+                Full::new(Bytes::from(r#"{"user":"alice","token":"s3cr3t-TOKEN"}"#))
+                    .map_err(|err| anyhow!("{err}"))
+                    .boxed(),
+            )?),
+        (&Method::GET, "/image.png") => {
+            Ok(Response::builder().header(CONTENT_TYPE, "image/png").body(
+                Full::new(Bytes::from_static(b"\x89PNG fake image bytes"))
+                    .map_err(|err| anyhow!("{err}"))
+                    .boxed(),
+            )?)
         }
         (&Method::POST, "/echo") => {
             let content_type = req.headers().get(CONTENT_TYPE).cloned();
@@ -128,8 +144,8 @@ pub async fn start_http_server() -> Result<(SocketAddr, oneshot::Sender<()>)> {
     Ok((addr, tx))
 }
 
-pub async fn start_proxy(web: bool) -> Result<(SocketAddr, oneshot::Sender<()>)> {
-    let server = build_proxy_server(web)?;
+pub async fn start_proxy() -> Result<(SocketAddr, oneshot::Sender<()>)> {
+    let server = build_proxy_server()?;
     run_proxy_server(server).await
 }
 
@@ -140,13 +156,9 @@ pub async fn run_proxy_server(server: Arc<Server>) -> Result<(SocketAddr, onesho
     Ok((proxy_addr, stop))
 }
 
-pub fn build_proxy_server(web: bool) -> Result<Arc<Server>> {
+pub fn build_proxy_server() -> Result<Arc<Server>> {
     let ca = build_ca()?;
-    let server = ServerBuilder::new(ca)
-        .print_mode(PrintMode::Nothing)
-        .web(web)
-        .build();
-    Ok(server)
+    ServerBuilder::new(ca).build()
 }
 
 pub fn build_proxy_client(proxy: &str) -> Result<reqwest::Client> {
@@ -188,43 +200,10 @@ pub fn build_ca() -> Result<CertificateAuthority> {
     Ok(ca)
 }
 
-pub async fn fetch_subscribe(url: &str, timeout: Duration) -> Result<String> {
-    let client = build_client()?;
-    let res = client.get(url).send().await.unwrap();
-    let mut chunks = BytesMut::new();
-    let mut stream = res.bytes_stream();
-    tokio::select! {
-        _ = async {
-                while let Some(chunk) = stream.next().await {
-                    chunks.extend_from_slice(&chunk.unwrap());
-                }
-        } => {}
-        _ = tokio::time::sleep(timeout) => {}
-    }
-    let output = std::str::from_utf8(&chunks).unwrap();
-    Ok(output.to_string())
-}
-
 pub fn resolve_fixture_path(path: &str) -> PathBuf {
     let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     dir.push("tests");
     dir.push("fixtures");
     dir.push(path);
     dir
-}
-
-pub fn mask_text(text: &str) -> String {
-    let re = fancy_regex::Regex::new(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}.\d+Z)|(\w{3}, \d{2} \w{3} \d{4} \d{2}:\d{2}:\d{2} GMT)").unwrap();
-    let text = re.replace_all(text, "<DATETIME>");
-    let re = fancy_regex::Regex::new(r#"localhost:\d+"#).unwrap();
-    let text = re.replace_all(&text, "localhost:<PORT>");
-    let re = fancy_regex::Regex::new(r#""gid": *\d+"#).unwrap();
-    let text = re.replace_all(&text, r#""gid":<GID>"#);
-    let re = fancy_regex::Regex::new(r#""time": *\d+"#).unwrap();
-    let text = re.replace_all(&text, r#""time":<TIME>"#);
-    let re = fancy_regex::Regex::new(r#""version": *"\S+""#).unwrap();
-    let text = re.replace_all(&text, r#""version":"<VERSION>""#);
-    let re = fancy_regex::Regex::new(r#"body_file": *"\S+""#).unwrap();
-    let text = re.replace_all(&text, r#"body_file":"<BODY_FILE>""#);
-    text.to_string()
 }

@@ -7,7 +7,7 @@ use anyhow::Result;
 
 #[tokio::test]
 async fn test_cert_page() -> Result<()> {
-    let (proxy_addr, stop_proxy) = start_proxy(false).await?;
+    let (proxy_addr, stop_proxy) = start_proxy().await?;
     let (_server_addr, stop_server) = start_http_server().await?;
 
     let client = build_proxy_client(&proxy_addr.to_string())?;
@@ -24,7 +24,7 @@ async fn test_cert_page() -> Result<()> {
 
 #[tokio::test]
 async fn test_cert_cer() -> Result<()> {
-    let (proxy_addr, stop_proxy) = start_proxy(false).await?;
+    let (proxy_addr, stop_proxy) = start_proxy().await?;
     let (_server_addr, stop_server) = start_http_server().await?;
 
     let client = build_proxy_client(&proxy_addr.to_string())?;
@@ -44,7 +44,7 @@ async fn test_cert_cer() -> Result<()> {
 
 #[tokio::test]
 async fn test_cert_pem() -> Result<()> {
-    let (proxy_addr, stop_proxy) = start_proxy(false).await?;
+    let (proxy_addr, stop_proxy) = start_proxy().await?;
     let (_server_addr, stop_server) = start_http_server().await?;
 
     let client = build_proxy_client(&proxy_addr.to_string())?;
