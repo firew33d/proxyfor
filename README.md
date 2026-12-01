@@ -19,9 +19,17 @@ the HTTPS interception core and the CA are kept.
 
 ## Install
 
+Prebuilt binaries for macOS, Linux and Windows are on the
+[Releases](https://github.com/firew33d/proxyfor/releases) page, each with a `.sha256` checksum.
+[Cleave](https://github.com/firew33d/Cleave) installs the right one with `cleave install proxyfor`.
+
+From source:
+
 ```sh
-cargo install --path .
+cargo install --git https://github.com/firew33d/proxyfor proxyfor
 ```
+
+Releases are built by `.github/workflows/release.yaml` when a `vX.Y.Z` tag is pushed.
 
 ## Run the proxy
 
