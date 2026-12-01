@@ -153,10 +153,7 @@ impl CompiledFilter {
                 return false;
             }
         }
-        if self.errors && e.error.is_none() {
-            return false;
-        }
-        true
+        !(self.errors && e.error.is_none())
     }
 }
 
