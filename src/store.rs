@@ -25,6 +25,8 @@ use std::{
 
 pub const INDEX_FILE: &str = "index.jsonl";
 pub const RAW_DIR: &str = "raw";
+/// Requests refused by `--enforce-scope`, one JSON object per line.
+pub const BLOCKED_FILE: &str = "blocked.jsonl";
 
 /// One line of `index.jsonl`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -126,6 +128,19 @@ impl Store {
         line.push(b'\n');
         let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
         index.write_all(&line)?;
+        Ok(())
+    }
+
+    /// Append one JSON line to `blocked.jsonl`: a request refused by `--enforce-scope`.
+    pub fn write_blocked(&self, entry: &serde_json::Value) -> Result<()> {
+        let mut line = serde_json::to_vec(entry)?;
+        line.push(b'\n');
+        let _index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join(BLOCKED_FILE))?
+            .write_all(&line)?;
         Ok(())
     }
 

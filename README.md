@@ -12,7 +12,8 @@ the HTTPS interception core and the CA are kept.
 - Logs to an `index.jsonl` file plus raw `.req`/`.res` files: readable, grep-able, easy to copy
   as evidence.
 - IDs survive restarts, and queries work while the proxy is stopped.
-- Scope file: everything is proxied, but only in-scope hosts are logged.
+- Scope file: only in-scope hosts are logged. With `--enforce-scope`, out-of-scope hosts are
+  also refused (403), so an agent can't reach them through the proxy.
 - Agent tagging: each exchange records which agent sent it.
 - Upstream TLS is not verified by default, so self-signed and lab targets work
   (`--verify-upstream` turns verification back on).
@@ -41,6 +42,7 @@ proxyfor serve -l 127.0.0.1:8080 -d ./proxy -s scope.txt
 |---|---|
 | `-d, --log-dir DIR` | Where to log (`$PROXYFOR_LOG_DIR`). Without it nothing is logged. |
 | `-s, --scope-file FILE` | Only log matching hosts (see below). `--log-all` overrides. |
+| `--enforce-scope` | Refuse hosts outside the scope file with a 403. Needs `-s`. |
 | `--max-body BYTES` | Max stored bytes per body. Default 2 MiB. Clients always get the full body. |
 | `--log-media` | Also store image/video/audio/font/archive response bodies (skipped by default). |
 | `--verify-upstream` | Verify upstream TLS certificates. |
@@ -54,6 +56,24 @@ acme.com          # exact host
 *.acme.com        # any subdomain
 !cdn.acme.com     # exclusion, wins over includes
 ```
+
+### Enforcing scope
+
+With `--enforce-scope`, a request to a host outside the scope file never leaves the proxy:
+
+- Plain HTTP gets `403` with an `x-proxyfor-blocked: out-of-scope` header.
+- An HTTPS (or other) `CONNECT` tunnel is refused with `403` before any upstream connection, so
+  the client sees a failed tunnel.
+- Each refusal is appended to `<log-dir>/blocked.jsonl` (`ts`, `agent`, `method`, `host`, `url`).
+  It is kept apart from `index.jsonl`, so `log` queries only show real traffic.
+
+Hosts are matched by name, exactly as written in the request. An IP address is only allowed if it is
+listed. Enforcement covers only traffic sent through the proxy. Clients that ignore
+`HTTP(S)_PROXY`, raw sockets, DNS lookups and hosts in `NO_PROXY` are not seen. The proxy also does
+not check where an in-scope name resolves to.
+
+`--log-all` still decides logging: `-s scope.txt --enforce-scope --log-all` blocks out-of-scope
+hosts and logs every allowed request.
 
 ### Agent tags
 

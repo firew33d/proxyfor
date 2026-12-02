@@ -66,6 +66,7 @@ pub struct ServerBuilder {
     reverse_proxy_url: Option<String>,
     store: Option<Arc<Store>>,
     scope: Scope,
+    enforce_scope: Option<Scope>,
     limits: CaptureLimits,
     verify_upstream: bool,
     agent_header: String,
@@ -78,6 +79,7 @@ impl ServerBuilder {
             reverse_proxy_url: None,
             store: None,
             scope: Scope::all(),
+            enforce_scope: None,
             limits: CaptureLimits::default(),
             verify_upstream: false,
             agent_header: DEFAULT_AGENT_HEADER.into(),
@@ -97,6 +99,13 @@ impl ServerBuilder {
 
     pub fn scope(mut self, scope: Scope) -> Self {
         self.scope = scope;
+        self
+    }
+
+    /// Refuse requests to hosts outside this scope (403, recorded in `blocked.jsonl`).
+    /// Independent of [`Self::scope`], which only decides logging.
+    pub fn enforce_scope(mut self, scope: Option<Scope>) -> Self {
+        self.enforce_scope = scope;
         self
     }
 
@@ -120,10 +129,11 @@ impl ServerBuilder {
             .map_err(|_| anyhow!("Invalid agent header name '{}'", self.agent_header))?;
         let (client, ws_connector) = build_upstream(self.verify_upstream);
         info!(
-            "reverse_proxy_url={:?}, log_dir={:?}, scope={:?}, limits={:?}, verify_upstream={}",
+            "reverse_proxy_url={:?}, log_dir={:?}, scope={:?}, enforce_scope={:?}, limits={:?}, verify_upstream={}",
             self.reverse_proxy_url,
             self.store.as_ref().map(|v| v.dir().display().to_string()),
             self.scope,
+            self.enforce_scope,
             self.limits,
             self.verify_upstream,
         );
@@ -132,6 +142,7 @@ impl ServerBuilder {
             reverse_proxy_url: self.reverse_proxy_url,
             store: self.store,
             scope: self.scope,
+            enforce_scope: self.enforce_scope,
             limits: self.limits,
             agent_header,
             client,
@@ -145,6 +156,7 @@ pub struct Server {
     reverse_proxy_url: Option<String>,
     store: Option<Arc<Store>>,
     scope: Scope,
+    enforce_scope: Option<Scope>,
     limits: CaptureLimits,
     agent_header: HeaderName,
     /// One pooled client for every upstream request.
@@ -220,6 +232,21 @@ impl Server {
             .or(inherited_agent)
             .or_else(|| agent_from_proxy_auth(req.headers()));
 
+        // Checked before any upstream connection. For CONNECT the tunnel's host is checked here,
+        // which also covers raw (non-HTTP) tunnels; each request inside a tunnel comes back through
+        // `handle` and is checked again on its own URL.
+        let host = if method == Method::CONNECT {
+            req.uri()
+                .authority()
+                .map(|a| a.host().to_lowercase())
+                .unwrap_or_default()
+        } else {
+            split_url(&uri).0
+        };
+        if let Some(res) = self.check_enforced_scope(&host, &method, &uri, agent.as_deref()) {
+            return Ok(res);
+        }
+
         if method == Method::CONNECT {
             return self.handle_connect(req, agent);
         }
@@ -259,6 +286,46 @@ impl Server {
                 Ok(self.upstream_error(exchange, err))
             }
         }
+    }
+
+    /// Under `--enforce-scope`, the 403 response for an out-of-scope host (`None` = allowed).
+    fn check_enforced_scope(
+        &self,
+        host: &str,
+        method: &Method,
+        uri: &str,
+        agent: Option<&str>,
+    ) -> Option<Response> {
+        let scope = self.enforce_scope.as_ref()?;
+        if !host.is_empty() && scope.is_in_scope(host) {
+            return None;
+        }
+        let shown = if host.is_empty() { "(no host)" } else { host };
+        warn!("Blocked out-of-scope {method} {uri} (agent {agent:?})");
+        if let Some(store) = &self.store {
+            let ts = OffsetDateTime::now_utc()
+                .format(&Rfc3339)
+                .unwrap_or_default();
+            let entry = json!({
+                "ts": ts,
+                "agent": agent,
+                "method": method.as_str(),
+                "host": shown,
+                "url": uri,
+            });
+            if let Err(err) = store.write_blocked(&entry) {
+                warn!("Failed to record blocked request: {err}");
+            }
+        }
+        let mut res = text_response(
+            StatusCode::FORBIDDEN,
+            format!("proxyfor: {shown} is out of scope; request blocked (--enforce-scope)\n"),
+        );
+        res.headers_mut().insert(
+            "x-proxyfor-blocked",
+            HeaderValue::from_static("out-of-scope"),
+        );
+        Some(res)
     }
 
     /// Start logging an exchange, if there is a store and the host is in scope.

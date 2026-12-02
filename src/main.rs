@@ -66,6 +66,9 @@ struct ServeArgs {
     /// Log every host, even with a scope file
     #[arg(long)]
     log_all: bool,
+    /// Refuse requests to hosts outside the scope file (403 + <log-dir>/blocked.jsonl)
+    #[arg(long, requires = "scope_file")]
+    enforce_scope: bool,
     /// Verify upstream TLS certificates (off by default so self-signed targets work)
     #[arg(long)]
     verify_upstream: bool,
@@ -261,6 +264,20 @@ async fn serve(args: ServeArgs) -> Result<()> {
         (Some(path), false) => Scope::load(path)?,
         _ => Scope::all(),
     };
+    let enforce_scope = match (&args.scope_file, args.enforce_scope) {
+        (Some(path), true) => {
+            let scope = Scope::load(path)?;
+            if !scope.has_includes() {
+                eprintln!(
+                    "warning: scope file '{}' has no in-scope hosts; --enforce-scope will block everything",
+                    path.display()
+                );
+            }
+            Some(scope)
+        }
+        _ => None,
+    };
+    let enforcing = enforce_scope.is_some();
     let store = match &args.log_dir {
         Some(dir) => Some(Arc::new(Store::open(dir)?)),
         None => None,
@@ -269,6 +286,7 @@ async fn serve(args: ServeArgs) -> Result<()> {
         .reverse_proxy_url(args.reverse_proxy_url.map(sanitize_reverse_proxy_url))
         .store(store)
         .scope(scope)
+        .enforce_scope(enforce_scope)
         .limits(CaptureLimits {
             max_body: args.max_body,
             log_media: args.log_media,
@@ -286,6 +304,9 @@ async fn serve(args: ServeArgs) -> Result<()> {
     match &args.log_dir {
         Some(dir) => eprintln!("Logging traffic to {}", dir.display()),
         None => eprintln!("No --log-dir: traffic is forwarded but not logged"),
+    }
+    if enforcing {
+        eprintln!("Enforcing scope: out-of-scope hosts get 403");
     }
     shutdown_signal().await;
     let _ = stop_server.send(());
