@@ -1,6 +1,6 @@
 [package]
 name = "proxyfor"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 authors = ["sigoden <sigoden@gmail.com>"]
 description = "Headless HTTP(S)/WS(S) logging proxy with a query CLI, built for AI security agents"
