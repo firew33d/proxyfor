@@ -1,4 +1,5 @@
-//! Which hosts get logged. Traffic to every host is still proxied; scope only decides logging.
+//! Which hosts are in scope. By default scope only decides logging and every host is still
+//! proxied; with `serve --enforce-scope` the proxy also refuses out-of-scope hosts.
 //!
 //! Scope file format, one pattern per line:
 //!
@@ -55,11 +56,20 @@ impl Scope {
         scope
     }
 
+    /// No include patterns: under `--enforce-scope` this blocks every host.
+    pub fn has_includes(&self) -> bool {
+        self.all || !self.includes.is_empty()
+    }
+
     pub fn is_in_scope(&self, host: &str) -> bool {
         if self.all {
             return true;
         }
-        let host = host.trim_end_matches('.').to_lowercase();
+        let host = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_lowercase();
         if self.excludes.iter().any(|p| host_matches(p, &host)) {
             return false;
         }
@@ -109,5 +119,10 @@ mod tests {
         assert!(!scope.is_in_scope("google.com"));
         assert!(Scope::all().is_in_scope("google.com"));
         assert!(!Scope::parse("").is_in_scope("acme.com"));
+        assert!(scope.is_in_scope("ACME.com."));
+        assert!(Scope::parse("::1\n").is_in_scope("[::1]"));
+        assert!(!Scope::parse("").has_includes());
+        assert!(!Scope::parse("!cdn.acme.com\n").has_includes());
+        assert!(scope.has_includes());
     }
 }
