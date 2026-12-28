@@ -57,13 +57,26 @@ fn write(store: &Store, change: impl Fn(&mut IndexEntry), body: &str) -> u64 {
 #[test]
 fn a_file_log_that_goes_on_after_the_import_is_noticed() {
     let dir = temp_dir("stale");
-    let files = Store::open_as(&dir, LogFormat::Files).unwrap();
-    write(&files, |_| {}, "one");
+    let old_proxy = temp_dir("stale-old");
+    write(
+        &Store::open_as(&old_proxy, LogFormat::Files).unwrap(),
+        |_| {},
+        "one",
+    );
+    // An old proxy knows no lock and just goes on
+    let copy_log = || {
+        fs::create_dir_all(dir.join("raw")).unwrap();
+        for name in ["index.jsonl", "raw/000001.res", "raw/000002.res"] {
+            let _ = fs::copy(old_proxy.join(name), dir.join(name));
+        }
+    };
+    copy_log();
     let from = dir.to_str().unwrap();
     assert!(run(&dir, &["import", "--from", from]).0);
     assert_eq!(run(&dir, &["list"]).2, "");
 
-    write(&files, |_| {}, "two");
+    write(&Store::open(&old_proxy).unwrap(), |_| {}, "two");
+    copy_log();
     let (ok, out, err) = run(&dir, &["list"]);
     assert!(ok && out.lines().count() == 1);
     assert!(
@@ -78,6 +91,7 @@ fn a_file_log_that_goes_on_after_the_import_is_noticed() {
     let (_, out, err) = run(&dir, &["list"]);
     assert_eq!((out.lines().count(), err.as_str()), (3, ""));
     let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&old_proxy);
 }
 
 #[test]

@@ -214,7 +214,14 @@ impl Db {
         })
     }
 
-    pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
+    /// The connection as a reader that also sees what it has not committed yet.
+    pub(crate) fn into_reader(self) -> DbReader {
+        DbReader {
+            conn: self.conn.into_inner().unwrap_or_else(|e| e.into_inner()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -305,7 +312,7 @@ fn store_body(conn: &Connection, message: Option<&Message>) -> Result<Option<i64
     }
 }
 
-/// Insert (or replace) the raw request and response of an exchange.
+/// Insert the raw request and response of an exchange. Fails when the id has some already.
 pub(crate) fn insert_raw(
     conn: &Connection,
     id: u64,
@@ -315,7 +322,7 @@ pub(crate) fn insert_raw(
     let req_body = store_body(conn, req)?;
     let res_body = store_body(conn, res)?;
     conn.prepare_cached(
-        "INSERT OR REPLACE INTO raw(id, req_head, req_body, res_head, res_body)
+        "INSERT INTO raw(id, req_head, req_body, res_head, res_body)
          VALUES(?1, ?2, ?3, ?4, ?5)",
     )?
     .execute(params![
@@ -439,7 +446,7 @@ impl Prefilter {
 /// Reader side, for the `log` commands. Never changes the log.
 #[derive(Debug)]
 pub struct DbReader {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl DbReader {
@@ -537,6 +544,19 @@ impl DbReader {
             .optional()?
             .ok_or_else(|| anyhow!("Body {body_id} is missing from the database"))?;
         unpack(size, codec, data)
+    }
+
+    /// Whether anything is stored for this part, without reading its body.
+    pub(crate) fn has(&self, id: u64, part: Part) -> Result<bool> {
+        let Ok(id) = i64::try_from(id) else {
+            return Ok(false);
+        };
+        let sql = match part {
+            Part::Req => "SELECT 1 FROM raw WHERE id=?1 AND req_head IS NOT NULL",
+            Part::Res => "SELECT 1 FROM raw WHERE id=?1 AND res_head IS NOT NULL",
+            Part::Ws => "SELECT 1 FROM ws WHERE id=?1",
+        };
+        Ok(self.conn.prepare_cached(sql)?.exists([id])?)
     }
 
     pub(crate) fn body_hash(&self, body_id: i64) -> Result<Hash> {

@@ -88,6 +88,27 @@ fn files_in(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
+/// What a proxy that knows no lock leaves in `to`.
+fn copy_file_log(from: &Path, to: &Path) {
+    fs::create_dir_all(to.join("raw")).unwrap();
+    fs::copy(from.join("index.jsonl"), to.join("index.jsonl")).unwrap();
+    for (name, data) in files_in(&from.join("raw")) {
+        fs::write(to.join("raw").join(name), data).unwrap();
+    }
+}
+
+/// Everything a log folder answers: entries and stored bytes.
+fn contents(dir: &Path) -> Vec<(IndexEntry, Vec<Option<Vec<u8>>>)> {
+    let log = LogReader::open(dir).unwrap();
+    let entries = read_index(dir).unwrap().into_iter();
+    entries
+        .map(|e| {
+            let parts = Part::ALL.map(|part| log.raw(e.id, part).unwrap());
+            (e, parts.into())
+        })
+        .collect()
+}
+
 fn quiet(from: &Path, to: &Path) -> Result<proxyfor::import::ImportReport> {
     import(from, to, &mut |_| {})
 }
@@ -206,13 +227,13 @@ fn import_keeps_every_byte_and_every_answer() -> Result<()> {
 
 #[test]
 fn import_into_the_same_folder_switches_it_over() -> Result<()> {
-    let dir = temp_dir("same");
-    let files = Store::open_as(&dir, LogFormat::Files)?;
-    fill(&files, 10);
+    let (dir, old_proxy) = (temp_dir("same"), temp_dir("same-old"));
+    fill(&Store::open_as(&old_proxy, LogFormat::Files)?, 10);
+    copy_file_log(&old_proxy, &dir);
     assert_eq!(quiet(&dir, &dir)?.exchanges_added, 10);
-    // the old proxy was still running and logged two more
-    fill(&files, 2);
-    drop(files);
+    // a proxy from before the lock was still running and logged two more
+    fill(&Store::open(&old_proxy)?, 2);
+    copy_file_log(&old_proxy, &dir);
 
     // the restarted proxy uses the database and skips the ids of the file log
     let store = Store::open(&dir)?;
@@ -224,14 +245,20 @@ fn import_into_the_same_folder_switches_it_over() -> Result<()> {
         [(1..=10).collect::<Vec<_>>(), vec![13, 14, 15]].concat()
     );
 
-    // importing again, with that proxy running, adds the two and changes nothing else
+    // importing again adds the two and changes nothing else, but not while a proxy is writing
+    let err = quiet(&dir, &dir).unwrap_err().to_string();
+    assert!(err.contains("stop it first"), "{err}");
+    assert_eq!(ids(&dir).len(), 13);
+    drop(store);
     let report = quiet(&dir, &dir)?;
     assert_eq!((report.exchanges, report.exchanges_added), (12, 2));
     assert_eq!(ids(&dir), (1..=15).collect::<Vec<_>>());
     assert_eq!(quiet(&dir, &dir)?.exchanges_added, 0);
-    fill(&store, 1);
+    fill(&Store::open(&dir)?, 1);
     assert_eq!(ids(&dir).last(), Some(&16));
-    let _ = fs::remove_dir_all(&dir);
+    for dir in [dir, old_proxy] {
+        let _ = fs::remove_dir_all(dir);
+    }
     Ok(())
 }
 
@@ -248,7 +275,7 @@ fn import_notices_a_copy_that_differs() -> Result<()> {
         let path = old.join("raw").join(name);
         let good = fs::read(&path).unwrap_or_default();
         let mut bad = good.clone();
-        bad.push(b'!');
+        bad.insert(0, b'!');
         fs::write(&path, bad)?;
         let err = format!("{:#}", quiet(&old, &new).unwrap_err());
         assert!(err.contains(&format!("{part} of exchange")), "{err}");
@@ -274,7 +301,9 @@ fn import_refuses_to_mix_two_logs() -> Result<()> {
     let mut other = entry(id);
     other.url = "http://other.test/".into();
     store.write(&other, Some(b"GET / HTTP/1.1\r\n\r\n"), None)?;
-    assert!(quiet(&old, &new).is_err());
+    drop(store);
+    let err = quiet(&old, &new).unwrap_err().to_string();
+    assert!(err.contains("different exchange 1"), "{err}");
     assert_eq!(read_index(&new)?, vec![other]);
 
     // a duplicate id would lose an exchange: nothing usable may be left behind
@@ -313,6 +342,131 @@ fn backup_while_the_proxy_is_writing() -> Result<()> {
     }
     assert!(LogDir::new(&dir).backup(&copy.join("traffic.db")).is_err());
     for dir in [dir, copy] {
+        let _ = fs::remove_dir_all(dir);
+    }
+    Ok(())
+}
+
+/// Raw files without an index line say nothing about their exchange: they must not replace the
+/// bytes of another one.
+#[test]
+fn import_never_changes_a_stored_exchange() -> Result<()> {
+    let (old, new) = (temp_dir("keep-old"), temp_dir("keep-new"));
+    fill(&Store::open(&new)?, 3);
+    let before = contents(&new);
+    let files = Store::open_as(&old, LogFormat::Files)?;
+    for _ in 0..3 {
+        files.alloc_id();
+    }
+    fill(&files, 1);
+    fs::write(old.join("raw/000002.res"), b"HTTP/1.1 500 X\r\n\r\nother")?;
+    let err = quiet(&old, &new).unwrap_err().to_string();
+    assert!(err.contains("different exchange 2"), "{err}");
+    assert_eq!(contents(&new), before);
+
+    // an import that fails after it has started to write takes everything back
+    fs::remove_file(old.join("raw/000002.res"))?;
+    fs::create_dir(old.join("raw/000004.ws"))?;
+    assert!(quiet(&old, &new).is_err());
+    assert_eq!(contents(&new), before);
+
+    fs::remove_dir(old.join("raw/000004.ws"))?;
+    assert_eq!(quiet(&old, &new)?.exchanges_added, 1);
+    assert_eq!(contents(&new)[..3], before);
+    for dir in [old, new] {
+        let _ = fs::remove_dir_all(dir);
+    }
+    Ok(())
+}
+
+#[test]
+fn import_again_completes_what_was_still_open() -> Result<()> {
+    let dir = temp_dir("open");
+    let files = Store::open_as(&dir, LogFormat::Files)?;
+    fill(&files, 9); // 9 has websocket messages
+    drop(files);
+    let raw = |name: &str| dir.join("raw").join(name);
+    // the request of 10 was written, its response and index line were not
+    fs::write(raw("000010.req"), b"GET / HTTP/1.1\r\n\r\n")?;
+    assert_eq!(quiet(&dir, &dir)?.without_entry, 1);
+
+    let ws = [
+        fs::read(raw("000009.ws"))?,
+        b"{\"data\":\"later\"}\n".to_vec(),
+    ]
+    .concat();
+    fs::write(raw("000009.ws"), &ws)?;
+    fs::write(raw("000010.res"), b"HTTP/1.1 200 OK\r\n\r\nlate")?;
+    let mut index = fs::read_to_string(dir.join("index.jsonl"))?;
+    index += &format!("{}\n", serde_json::to_string(&entry(10))?);
+    fs::write(dir.join("index.jsonl"), index)?;
+    let report = quiet(&dir, &dir)?;
+    assert_eq!((report.exchanges, report.exchanges_added), (10, 1));
+    assert_eq!(report.files, files_in(&dir.join("raw")).len() as u64);
+    let log = LogReader::open(&dir)?;
+    assert_eq!(log.raw(9, Part::Ws)?, Some(ws));
+    assert_eq!(
+        log.raw(10, Part::Res)?.unwrap(),
+        b"HTTP/1.1 200 OK\r\n\r\nlate"
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn import_refuses_a_target_it_would_damage() -> Result<()> {
+    let (old, new) = (temp_dir("refuse-old"), temp_dir("refuse-new"));
+    fill(&Store::open_as(&old, LogFormat::Files)?, 3);
+
+    // a file log of the target would disappear behind the database
+    let own = Store::open_as(&new, LogFormat::Files)?;
+    fill(&own, 2);
+    drop(own);
+    let err = quiet(&old, &new).unwrap_err().to_string();
+    assert!(err.contains("another file log"), "{err}");
+    assert_eq!(read_index(&new)?.len(), 2);
+    fs::remove_dir_all(&new)?;
+
+    // SQLite would replay the rest of a deleted database over the new one
+    fs::create_dir_all(&new)?;
+    fs::write(new.join("traffic.db-wal"), b"old")?;
+    let err = quiet(&old, &new).unwrap_err().to_string();
+    assert!(err.contains("left over"), "{err}");
+    fs::remove_file(new.join("traffic.db-wal"))?;
+
+    // what SQLite or this version can't hold
+    let index = fs::read_to_string(old.join("index.jsonl"))?;
+    for (from, to, want) in [
+        ("\"id\":3", "\"id\":18446744073709551610", "too large"),
+        ("\"id\":3", "\"id\":3,\"new\":\"x\"", "field 'new'"),
+    ] {
+        fs::write(old.join("index.jsonl"), index.replace(from, to))?;
+        let err = quiet(&old, &new).unwrap_err().to_string();
+        assert!(err.contains(want), "{err}");
+    }
+    assert!(!new.join("traffic.db").exists() && !new.join("traffic.db.partial").exists());
+
+    // with all that out of the way it works, and a blocked.jsonl of the target stays
+    fs::write(old.join("index.jsonl"), index)?;
+    fs::write(old.join("blocked.jsonl"), b"{}\n")?;
+    fs::write(new.join("blocked.jsonl"), b"{\"own\":1}\n")?;
+    assert!(quiet(&old, &new)?.blocked_differs);
+    assert_eq!(fs::read(new.join("blocked.jsonl"))?, b"{\"own\":1}\n");
+    assert_eq!(contents(&new), contents(&old));
+    for dir in [old, new] {
+        let _ = fs::remove_dir_all(dir);
+    }
+    Ok(())
+}
+
+#[test]
+fn export_reports_a_file_it_cannot_read() -> Result<()> {
+    let (dir, out) = (temp_dir("unreadable"), temp_dir("unreadable-out"));
+    fill(&Store::open_as(&dir, LogFormat::Files)?, 1);
+    fs::remove_file(dir.join("raw/000001.res"))?;
+    fs::create_dir(dir.join("raw/000001.res"))?;
+    assert!(LogDir::new(&dir).export(&[1], &out).is_err());
+    for dir in [dir, out] {
         let _ = fs::remove_dir_all(dir);
     }
     Ok(())

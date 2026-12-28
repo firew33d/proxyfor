@@ -17,19 +17,24 @@ use crate::db::{Db, DbReader, Prefilter, DB_FILE};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 
 pub const INDEX_FILE: &str = "index.jsonl";
 pub const RAW_DIR: &str = "raw";
 /// Requests refused by `--enforce-scope`, one JSON object per line.
 pub const BLOCKED_FILE: &str = "blocked.jsonl";
+/// Locked by the process that writes to the folder, see [`FolderLock`].
+pub const LOCK_FILE: &str = "proxyfor.lock";
+/// A proxy that is told to stop still writes its last exchanges. A new one waits this long for it.
+const LOCK_WAIT: Duration = Duration::from_secs(4);
 
 /// One line of `index.jsonl`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -113,7 +118,8 @@ impl LogFormat {
     /// `log` commands can tell which one to read from the files alone.
     fn resolve(self, dir: &Path) -> Result<LogFormat> {
         let has_db = dir.join(DB_FILE).exists();
-        let has_index = fs::metadata(dir.join(INDEX_FILE)).is_ok_and(|m| m.len() > 0);
+        // An empty index counts: its proxy may not have finished an exchange yet.
+        let has_index = dir.join(INDEX_FILE).exists();
         match self {
             LogFormat::Files if has_db => bail!(
                 "'{}' holds a SQLite log ({DB_FILE}); use another folder for the file format",
@@ -130,6 +136,59 @@ impl LogFormat {
     }
 }
 
+/// The right to write to a log folder. Two writers would give the same id to different exchanges, so
+/// there is one proxy or import per folder. The system drops the lock when the process ends, however
+/// it ends. `log` queries don't need it.
+#[derive(Debug)]
+pub struct FolderLock {
+    _file: File,
+}
+
+impl FolderLock {
+    pub fn take(dir: &Path, wait: Duration) -> Result<Self> {
+        let path = dir.join(LOCK_FILE);
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("Failed to open '{}'", path.display()))?;
+        let end = Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    let mut pid = String::new();
+                    let _ = file.read_to_string(&mut pid);
+                    let pid = match pid.trim() {
+                        "" => String::new(),
+                        pid => format!(" (pid {pid})"),
+                    };
+                    bail!(
+                        "Another proxyfor{pid} is writing to '{}'; stop it first or use another folder",
+                        dir.display()
+                    );
+                }
+                // Some network file systems have no locks
+                Err(TryLockError::Error(err)) if err.kind() == std::io::ErrorKind::Unsupported => {
+                    warn!("'{}' can't be locked: {err}", path.display());
+                    break;
+                }
+                Err(TryLockError::Error(err)) => {
+                    return Err(err).with_context(|| format!("Failed to lock '{}'", path.display()))
+                }
+            }
+        }
+        file.set_len(0)?;
+        file.write_all(format!("{}\n", std::process::id()).as_bytes())?;
+        Ok(Self { _file: file })
+    }
+}
+
 /// Writer side of the log. Shared by every connection of a running proxy.
 #[derive(Debug)]
 pub struct Store {
@@ -137,6 +196,8 @@ pub struct Store {
     next_id: AtomicU64,
     backend: Backend,
     blocked: Mutex<()>,
+    /// Last field, so it is dropped after the backend.
+    _lock: FolderLock,
 }
 
 #[derive(Debug)]
@@ -154,9 +215,15 @@ impl Store {
     }
 
     pub fn open_as(dir: impl AsRef<Path>, format: LogFormat) -> Result<Self> {
-        let dir = dir.as_ref().to_path_buf();
+        Self::open_waiting(dir.as_ref(), format, LOCK_WAIT)
+    }
+
+    fn open_waiting(dir: &Path, format: LogFormat, wait: Duration) -> Result<Self> {
+        let dir = dir.to_path_buf();
         fs::create_dir_all(&dir)
             .with_context(|| format!("Failed to create log dir '{}'", dir.display()))?;
+        // Before anything else: the format and the next id depend on what is in the folder.
+        let lock = FolderLock::take(&dir, wait)?;
         let raw_dir = dir.join(RAW_DIR);
         let index_path = dir.join(INDEX_FILE);
         // An imported folder can hold both formats: never reuse an id of the old one.
@@ -183,6 +250,7 @@ impl Store {
             next_id: AtomicU64::new(max_id + 1),
             backend,
             blocked: Mutex::new(()),
+            _lock: lock,
         })
     }
 
@@ -344,7 +412,16 @@ impl LogReader {
     pub fn raw(&self, id: u64, part: Part) -> Result<Option<Vec<u8>>> {
         match self {
             Self::Db(db) => db.raw(id, part),
-            Self::Files(dir) => Ok(fs::read(raw_path(&dir.join(RAW_DIR), id, part.ext())).ok()),
+            Self::Files(dir) => {
+                let path = raw_path(&dir.join(RAW_DIR), id, part.ext());
+                match fs::read(&path) {
+                    Ok(data) => Ok(Some(data)),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(err) => {
+                        Err(err).with_context(|| format!("Failed to read '{}'", path.display()))
+                    }
+                }
+            }
         }
     }
 
@@ -532,16 +609,53 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Two proxies on one folder hand out the same ids. Nothing may be lost or overwritten.
+    /// Two proxies on one folder would hand out the same ids.
+    #[test]
+    fn a_folder_has_one_writer() {
+        for format in [LogFormat::Files, LogFormat::Sqlite] {
+            let dir = temp_dir(&format!("lock-{format:?}"));
+            let first = Store::open_as(&dir, format).unwrap();
+            let second = |wait| Store::open_waiting(&dir, LogFormat::Auto, wait);
+            let err = second(Duration::ZERO).unwrap_err().to_string();
+            assert!(err.contains("is writing to"), "{err}");
+            #[cfg(unix)] // Windows does not let anybody read a locked file
+            assert!(err.contains(&std::process::id().to_string()), "{err}");
+            // refused before it changed anything, and queries still work
+            write_three(&first);
+            assert_eq!(ids(&dir), vec![1, 2, 3]);
+
+            // a restart: the new proxy starts while the old one is still stopping
+            let old = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(first);
+            });
+            let next = second(Duration::from_secs(10)).unwrap();
+            old.join().unwrap();
+            assert_eq!((next.format(), next.alloc_id()), (format, 4));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Where locks don't work, a taken id must still not cost an exchange.
     #[test]
     fn a_taken_id_gets_the_next_free_one() {
         let dir = temp_dir("taken");
         let a = Store::open(&dir).unwrap();
-        let b = Store::open(&dir).unwrap();
         write_three(&a);
-        write_three(&b);
+        let b = Db::open(&dir.join(DB_FILE)).unwrap();
+        for id in 1..=3 {
+            let raw = b"GET / HTTP/1.1\r\n\r\n";
+            assert_eq!(b.write(&entry(id), Some(raw), None).unwrap(), id + 3);
+        }
         assert_eq!(ids(&dir), vec![1, 2, 3, 4, 5, 6]);
-        assert!(b.alloc_id() >= 7);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_index_is_a_file_log() {
+        let dir = temp_dir("empty-index");
+        drop(Store::open_as(&dir, LogFormat::Files).unwrap());
+        assert_eq!(Store::open(&dir).unwrap().format(), LogFormat::Files);
         let _ = fs::remove_dir_all(&dir);
     }
 

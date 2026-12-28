@@ -9,7 +9,7 @@ use proxyfor::{
     query::{Filter, LogDir, SearchOptions},
     scope::Scope,
     server::{ServerBuilder, DEFAULT_AGENT_HEADER},
-    store::{not_imported, LogFormat, Part, Store},
+    store::{not_imported, LogFormat, Part, Store, BLOCKED_FILE},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -448,7 +448,7 @@ fn warn_not_imported(dir: &Path) {
         let dir = shell_words::quote(&dir.display().to_string()).to_string();
         eprintln!(
             "warning: the file log in {dir} has exchanges that {DB_FILE} lacks (newest: id {id}). They are \
-             not shown. Restart the proxy that writes them, then: proxyfor log -d {dir} import --from {dir}"
+             not shown. Stop the proxy, then: proxyfor log -d {dir} import --from {dir}"
         );
     }
 }
@@ -484,8 +484,13 @@ fn run_import(from: &Path, to: &Path) -> Result<String> {
             r.ignored_files[..r.ignored_files.len().min(5)].join(", ")
         ));
     }
+    if r.blocked_differs {
+        out.push_str(&format!(
+            "\nThe target has its own {BLOCKED_FILE}, which was left as it is."
+        ));
+    }
     out.push_str(
-        "\nThe file log is unchanged. If a proxy still writes to it, restart that proxy, then import again.",
+        "\nThe file log is unchanged. If an older proxy still writes to it, stop that proxy, then import again.",
     );
     Ok(out)
 }
