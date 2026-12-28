@@ -59,4 +59,4 @@ reqwest = { version = "0.12.2", features = ["rustls-tls", "stream"], default-fea
 [profile.release]
 lto = true
 strip = true
-opt-level = "z"
+opt-level = 3
