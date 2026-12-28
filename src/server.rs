@@ -39,6 +39,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::{
@@ -54,6 +55,7 @@ pub const CERT_PREFIX: &str = "http://proxyfor.local/";
 pub const DEFAULT_AGENT_HEADER: &str = "x-cleave-agent";
 const CERT_INDEX: &str = include_str!("../assets/install-certificate.html");
 const MAX_AGENT_LEN: usize = 64;
+const DEFAULT_LOG_WAIT: Duration = Duration::from_secs(30);
 
 type Request = hyper::Request<Incoming>;
 type Response = hyper::Response<BoxBody<Bytes, anyhow::Error>>;
@@ -69,6 +71,7 @@ pub struct ServerBuilder {
     limits: CaptureLimits,
     verify_upstream: bool,
     agent_header: String,
+    log_wait: Duration,
 }
 
 impl ServerBuilder {
@@ -82,6 +85,7 @@ impl ServerBuilder {
             limits: CaptureLimits::default(),
             verify_upstream: false,
             agent_header: DEFAULT_AGENT_HEADER.into(),
+            log_wait: DEFAULT_LOG_WAIT,
         }
     }
 
@@ -123,6 +127,13 @@ impl ServerBuilder {
         self
     }
 
+    /// How long a request is held back while the log can't be written and too much waits already.
+    /// Then it is answered with 503.
+    pub fn log_wait(mut self, wait: Duration) -> Self {
+        self.log_wait = wait;
+        self
+    }
+
     pub fn build(self) -> Result<Arc<Server>> {
         let agent_header = HeaderName::from_bytes(self.agent_header.as_bytes())
             .map_err(|_| anyhow!("Invalid agent header name '{}'", self.agent_header))?;
@@ -144,6 +155,7 @@ impl ServerBuilder {
             enforce_scope: self.enforce_scope,
             limits: self.limits,
             agent_header,
+            log_wait: self.log_wait,
             client,
             ws_connector,
         }))
@@ -158,6 +170,7 @@ pub struct Server {
     enforce_scope: Option<Scope>,
     limits: CaptureLimits,
     agent_header: HeaderName,
+    log_wait: Duration,
     /// One pooled client for every upstream request.
     client: UpstreamClient,
     /// TLS connector for upstream websockets (`None` = tungstenite's default, verifying).
@@ -253,8 +266,18 @@ impl Server {
         let exchange = self.start_exchange(&uri, &method, &req, agent.clone());
         if let Some(exchange) = &exchange {
             let waiting = Waiting::new(Some(exchange.clone()));
-            exchange.store().room().await;
+            let room = tokio::time::timeout(self.log_wait, exchange.store().room()).await;
             waiting.done();
+            if room.is_err() {
+                // Not sent: a request that can't be logged would be missing as evidence.
+                let error = "the log can't be written (disk full or database locked?), so this \
+                             request was not sent; see proxyfor.log";
+                return Ok(self.failed(
+                    Some(exchange.clone()),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    error,
+                ));
+            }
         }
 
         if hyper_tungstenite::is_upgrade_request(&req) {
@@ -658,13 +681,22 @@ impl Server {
         exchange: Option<Arc<Exchange>>,
         error: impl std::fmt::Display,
     ) -> Response {
-        let error = error.to_string();
         warn!("Upstream error: {error}");
+        self.failed(exchange, StatusCode::BAD_GATEWAY, error)
+    }
+
+    fn failed(
+        &self,
+        exchange: Option<Arc<Exchange>>,
+        status: StatusCode,
+        error: impl std::fmt::Display,
+    ) -> Response {
+        let error = error.to_string();
         if let Some(exchange) = exchange {
             exchange.add_error(&error);
             exchange.finish();
         }
-        text_response(StatusCode::BAD_GATEWAY, format!("proxyfor: {error}"))
+        text_response(status, format!("proxyfor: {error}"))
     }
 }
 

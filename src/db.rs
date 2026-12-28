@@ -121,7 +121,16 @@ fn unpack(size: i64, codec: i64, data: Vec<u8>) -> Result<Vec<u8>> {
     let size = usize::try_from(size).context("Damaged body: bad size")?;
     let out = match codec {
         CODEC_PLAIN => data,
-        CODEC_ZSTD => zstd::bulk::decompress(&data, size).context("Damaged body")?,
+        CODEC_ZSTD => {
+            // A damaged size must be an error, not a crash
+            let mut out = vec![];
+            out.try_reserve_exact(size)
+                .context("Damaged body: bad size")?;
+            zstd::bulk::Decompressor::new()?
+                .decompress_to_buffer(&data, &mut out)
+                .context("Damaged body")?;
+            out
+        }
         other => bail!("Unknown body codec {other} (written by a newer proxyfor?)"),
     };
     if out.len() != size {
@@ -686,5 +695,9 @@ mod tests {
         }
         assert!(unpack(3, CODEC_PLAIN, b"xx".to_vec()).is_err());
         assert!(unpack(3, CODEC_ZSTD, b"not zstd".to_vec()).is_err());
+        let packed = PackedBody::new(&[7; 1000]).unwrap();
+        for size in [-1, 999, 1001, i64::MAX] {
+            assert!(unpack(size, CODEC_ZSTD, packed.data.clone()).is_err());
+        }
     }
 }
