@@ -1526,6 +1526,7 @@ dependencies = [
  "hyper-util",
  "insta",
  "log",
+ "memchr",
  "moka",
  "pin-project-lite",
  "pretty_assertions",

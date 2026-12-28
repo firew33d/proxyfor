@@ -10,6 +10,7 @@ use crate::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use fancy_regex::Regex;
+use memchr::memmem;
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -266,6 +267,24 @@ impl TextMatcher {
 
     fn find(&self, text: &str) -> Option<(usize, usize)> {
         self.find_at(text, 0)
+    }
+
+    /// Whether plain text can be in `data`, without turning binary data into text first, which is
+    /// slow. That conversion only puts U+FFFD where bytes are invalid, so any other text it
+    /// contains is in the bytes too.
+    fn in_bytes(&self, data: &[u8]) -> bool {
+        match self {
+            TextMatcher::Plain { needle, .. } if needle.is_empty() => false,
+            TextMatcher::Plain { needle, .. } if needle.contains('\u{fffd}') => {
+                self.find(&String::from_utf8_lossy(data)).is_some()
+            }
+            TextMatcher::Plain {
+                needle,
+                ignore_case: true,
+            } => memmem::find(&data.to_ascii_lowercase(), needle.as_bytes()).is_some(),
+            TextMatcher::Plain { needle, .. } => memmem::find(data, needle.as_bytes()).is_some(),
+            TextMatcher::Regex(_) => true,
+        }
     }
 }
 
@@ -816,7 +835,7 @@ impl BodyMatches {
             Self::Plain(known) => known,
             Self::Off => unreachable!(),
         };
-        let in_head = matcher.find(&String::from_utf8_lossy(&head)).is_some();
+        let in_head = matcher.in_bytes(&head);
         let Some(body_id) = body_id else {
             return Ok(in_head.then_some(head));
         };
@@ -827,7 +846,7 @@ impl BodyMatches {
         let in_body = match known.get(&body_id) {
             Some(found) => *found,
             None => {
-                let found = matcher.find(&String::from_utf8_lossy(&body)).is_some();
+                let found = matcher.in_bytes(&body);
                 known.insert(body_id, found);
                 found
             }

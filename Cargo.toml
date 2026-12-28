@@ -25,6 +25,7 @@ hyper = { version = "1.0", features = ["full"] }
 hyper-rustls = { version = "0.27.3", default-features = false, features = ["webpki-roots", "webpki-tokio", "ring", "http1", "http2", "tls12"] }
 hyper-util = { version = "0.1", features = ["server-auto", "client-legacy"] }
 hyper-tungstenite = "0.17.0"
+memchr = "2"
 moka = { version = "0.12.5", features = ["future"] }
 pin-project-lite = "0.2.13"
 rand = "0.8.5"
