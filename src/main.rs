@@ -4,10 +4,12 @@ extern crate log;
 use proxyfor::{
     capture::CaptureLimits,
     cert::{init_ca, CertificateAuthority},
+    db::DB_FILE,
+    import::import,
     query::{Filter, LogDir, SearchOptions},
     scope::Scope,
     server::{ServerBuilder, DEFAULT_AGENT_HEADER},
-    store::Store,
+    store::{LogFormat, Part, Store},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -25,6 +27,7 @@ use tokio::net::TcpListener;
 const CA_CERT_FILENAME: &str = "proxyfor-ca-cert.cer";
 const PRIVATE_KEY_FILENAME: &str = "proxyfor-key.pem";
 const LOG_DIR_ENV: &str = "PROXYFOR_LOG_DIR";
+const LOG_FORMAT_ENV: &str = "PROXYFOR_LOG_FORMAT";
 const HOME_ENV: &str = "PROXYFOR_HOME";
 
 #[derive(Parser, Debug)]
@@ -36,7 +39,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Run the proxy and log traffic to files
+    /// Run the proxy and log traffic to a folder
     Serve(ServeArgs),
     /// Query the traffic log (works without a running proxy)
     Log(LogArgs),
@@ -57,9 +60,12 @@ struct ServeArgs {
         default_value = "127.0.0.1:8080"
     )]
     listen: String,
-    /// Folder to log traffic to (index.jsonl + raw/). Without it nothing is logged
+    /// Folder to log traffic to. Without it nothing is logged
     #[arg(short = 'd', long, value_name = "DIR", env = LOG_DIR_ENV)]
     log_dir: Option<PathBuf>,
+    /// How to write the log
+    #[arg(long, value_enum, value_name = "FORMAT", env = LOG_FORMAT_ENV, default_value_t)]
+    log_format: LogFormat,
     /// Only log hosts matching this scope file (one pattern per line: host, *.host, !host)
     #[arg(short = 's', long, value_name = "FILE")]
     scope_file: Option<PathBuf>,
@@ -208,6 +214,35 @@ enum LogCommand {
         #[arg(long, value_name = "URL")]
         proxy: Option<String>,
     },
+    /// Print the exact stored bytes of one part, for pipes
+    Raw {
+        id: u64,
+        #[arg(long, value_enum)]
+        part: Part,
+        /// Leave out the request/status line and headers
+        #[arg(long)]
+        body: bool,
+    },
+    /// Write exchanges as 000142.req, .res and .ws files, e.g. as evidence
+    Export {
+        #[arg(required = true, value_name = "ID")]
+        ids: Vec<u64>,
+        /// Folder to write to
+        #[arg(short = 'o', long, value_name = "DIR")]
+        output: PathBuf,
+    },
+    /// Copy a file log (index.jsonl + raw/) into a SQLite log and check every exchange
+    Import {
+        /// Folder with the file log. It is not changed
+        #[arg(long, value_name = "DIR")]
+        from: PathBuf,
+    },
+    /// Copy a SQLite log to one file, also while the proxy is running
+    Backup {
+        /// File to create
+        #[arg(short = 'o', long, value_name = "FILE")]
+        output: PathBuf,
+    },
     /// Hosts seen, busiest first
     Hosts {
         #[command(flatten)]
@@ -279,9 +314,10 @@ async fn serve(args: ServeArgs) -> Result<()> {
     };
     let enforcing = enforce_scope.is_some();
     let store = match &args.log_dir {
-        Some(dir) => Some(Arc::new(Store::open(dir)?)),
+        Some(dir) => Some(Arc::new(Store::open_as(dir, args.log_format)?)),
         None => None,
     };
+    let log_format = store.as_ref().map(|v| v.format());
     let server = ServerBuilder::new(ca)
         .reverse_proxy_url(args.reverse_proxy_url.map(sanitize_reverse_proxy_url))
         .store(store)
@@ -302,6 +338,9 @@ async fn serve(args: ServeArgs) -> Result<()> {
     info!("HTTP(S) proxy listening at {addr}");
     eprintln!("HTTP(S) proxy listening at {addr}");
     match &args.log_dir {
+        Some(dir) if log_format == Some(LogFormat::Sqlite) => {
+            eprintln!("Logging traffic to {}", dir.join(DB_FILE).display())
+        }
         Some(dir) => eprintln!("Logging traffic to {}", dir.display()),
         None => eprintln!("No --log-dir: traffic is forwarded but not logged"),
     }
@@ -351,6 +390,21 @@ fn run_log(args: LogArgs) -> Result<()> {
             md,
         } => dir.show(id, &part, if full { 0 } else { max_body }, md)?,
         LogCommand::Curl { id, proxy } => dir.curl(id, proxy.as_deref())?,
+        LogCommand::Raw { id, part, body } => {
+            let data = dir.raw(id, part, body)?;
+            return Ok(std::io::stdout().write_all(&data)?);
+        }
+        LogCommand::Export { ids, output } => dir
+            .export(&ids, &output)?
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        LogCommand::Import { from } => run_import(&from, &args.dir)?,
+        LogCommand::Backup { output } => {
+            dir.backup(&output)?;
+            format!("Saved a checked copy to {}", output.display())
+        }
         LogCommand::Hosts { filter, text } => dir.hosts(&filter.into(), text)?,
         LogCommand::Endpoints { filter, text } => dir.endpoints(&filter.into(), text)?,
     };
@@ -358,6 +412,43 @@ fn run_log(args: LogArgs) -> Result<()> {
         println!("{out}");
     }
     Ok(())
+}
+
+fn run_import(from: &Path, to: &Path) -> Result<String> {
+    let r = import(from, to, &mut |line| eprintln!("{line}"))?;
+    let gb = |bytes: u64| format!("{:.2} GB", bytes as f64 / 1e9);
+    let mut out = format!(
+        "{} exchanges ({} new) and {} raw files match, byte for byte.\n{} in files is {} in {}.",
+        r.exchanges,
+        r.exchanges_added,
+        r.files,
+        gb(r.file_bytes),
+        gb(r.database_bytes),
+        r.database.display()
+    );
+    if r.without_entry > 0 {
+        out.push_str(&format!(
+            "\n{} ids have raw files but no index line. Kept: `log raw` and `log export` find them.",
+            r.without_entry
+        ));
+    }
+    if r.bad_lines > 0 {
+        out.push_str(&format!(
+            "\n{} index lines can't be read and were not imported.",
+            r.bad_lines
+        ));
+    }
+    if !r.ignored_files.is_empty() {
+        out.push_str(&format!(
+            "\n{} files in raw/ are not part of the log and were not imported: {}",
+            r.ignored_files.len(),
+            r.ignored_files[..r.ignored_files.len().min(5)].join(", ")
+        ));
+    }
+    out.push_str(
+        "\nThe file log is unchanged. If a proxy still writes to it, restart that proxy, then import again.",
+    );
+    Ok(out)
 }
 
 fn run_ca(command: CaCommand) -> Result<()> {

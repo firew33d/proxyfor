@@ -1,4 +1,5 @@
-//! On-disk traffic log: one `index.jsonl` line per exchange plus raw HTTP files.
+//! On-disk traffic log, in one of two formats. New log folders use SQLite (see [`crate::db`]).
+//! Folders that already hold a file log keep it:
 //!
 //! ```text
 //! <log-dir>/
@@ -9,9 +10,11 @@
 //! ```
 //!
 //! IDs are allocated when a logged exchange starts, so they keep start order and survive restarts
-//! (the next id is one past the highest id seen in the index or the raw folder).
+//! (the next id is one past the highest id seen in the database, the index or the raw folder).
 
-use anyhow::{Context, Result};
+use crate::db::{Db, DbReader, Prefilter, DB_FILE};
+
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -19,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
 };
 
@@ -73,33 +76,113 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// The three things stored for an exchange, named like the extensions of the file format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Part {
+    Req,
+    Res,
+    Ws,
+}
+
+impl Part {
+    pub const ALL: [Part; 3] = [Part::Req, Part::Res, Part::Ws];
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            Part::Req => "req",
+            Part::Res => "res",
+            Part::Ws => "ws",
+        }
+    }
+}
+
+/// How a log folder is written.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum LogFormat {
+    /// Keep the format a folder already has; SQLite for a new one
+    #[default]
+    Auto,
+    /// `traffic.db`: every distinct body stored once, compressed
+    Sqlite,
+    /// `index.jsonl` plus `raw/` files
+    Files,
+}
+
+impl LogFormat {
+    /// The format to write `dir` with. A folder never holds two logs that are both in use, so
+    /// `log` commands can tell which one to read from the files alone.
+    fn resolve(self, dir: &Path) -> Result<LogFormat> {
+        let has_db = dir.join(DB_FILE).exists();
+        let has_index = fs::metadata(dir.join(INDEX_FILE)).is_ok_and(|m| m.len() > 0);
+        match self {
+            LogFormat::Files if has_db => bail!(
+                "'{}' holds a SQLite log ({DB_FILE}); use another folder for the file format",
+                dir.display()
+            ),
+            LogFormat::Sqlite if has_index && !has_db => bail!(
+                "'{}' holds a file log; convert it with `proxyfor log import` or use another folder",
+                dir.display()
+            ),
+            LogFormat::Auto if has_index && !has_db => Ok(LogFormat::Files),
+            LogFormat::Auto => Ok(LogFormat::Sqlite),
+            format => Ok(format),
+        }
+    }
+}
+
 /// Writer side of the log. Shared by every connection of a running proxy.
 #[derive(Debug)]
 pub struct Store {
     dir: PathBuf,
-    raw_dir: PathBuf,
     next_id: AtomicU64,
-    index: Mutex<File>,
+    backend: Backend,
+    blocked: Mutex<()>,
+}
+
+#[derive(Debug)]
+enum Backend {
+    Files {
+        raw_dir: PathBuf,
+        index: Mutex<File>,
+    },
+    Db(Arc<Db>),
 }
 
 impl Store {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        Self::open_as(dir, LogFormat::Auto)
+    }
+
+    pub fn open_as(dir: impl AsRef<Path>, format: LogFormat) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("Failed to create log dir '{}'", dir.display()))?;
         let raw_dir = dir.join(RAW_DIR);
-        fs::create_dir_all(&raw_dir)
-            .with_context(|| format!("Failed to create log dir '{}'", raw_dir.display()))?;
         let index_path = dir.join(INDEX_FILE);
-        let max_id = max_id_in_index(&index_path).max(max_id_in_raw(&raw_dir));
-        let index = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&index_path)
-            .with_context(|| format!("Failed to open '{}'", index_path.display()))?;
+        // An imported folder can hold both formats: never reuse an id of the old one.
+        let mut max_id = max_id_in_index(&index_path).max(max_id_in_raw(&raw_dir));
+        let backend = if format.resolve(&dir)? == LogFormat::Files {
+            fs::create_dir_all(&raw_dir)
+                .with_context(|| format!("Failed to create log dir '{}'", raw_dir.display()))?;
+            let index = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&index_path)
+                .with_context(|| format!("Failed to open '{}'", index_path.display()))?;
+            Backend::Files {
+                raw_dir,
+                index: Mutex::new(index),
+            }
+        } else {
+            let db = Db::open(&dir.join(DB_FILE))?;
+            max_id = max_id.max(db.max_id()?);
+            Backend::Db(Arc::new(db))
+        };
         Ok(Self {
             dir,
-            raw_dir,
             next_id: AtomicU64::new(max_id + 1),
-            index: Mutex::new(index),
+            backend,
+            blocked: Mutex::new(()),
         })
     }
 
@@ -107,27 +190,44 @@ impl Store {
         &self.dir
     }
 
+    /// The format in use: `Sqlite` or `Files`.
+    pub fn format(&self) -> LogFormat {
+        match &self.backend {
+            Backend::Files { .. } => LogFormat::Files,
+            Backend::Db(_) => LogFormat::Sqlite,
+        }
+    }
+
     pub fn alloc_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Write the raw files first, then the index line, so the index never points at missing files.
+    /// Store a finished exchange.
     pub fn write(
         &self,
         entry: &IndexEntry,
         raw_req: Option<&[u8]>,
         raw_res: Option<&[u8]>,
     ) -> Result<()> {
-        if let Some(data) = raw_req {
-            fs::write(raw_path(&self.raw_dir, entry.id, "req"), data)?;
+        match &self.backend {
+            // Raw files first, then the index line, so the index never points at missing files.
+            Backend::Files { raw_dir, index } => {
+                if let Some(data) = raw_req {
+                    fs::write(raw_path(raw_dir, entry.id, "req"), data)?;
+                }
+                if let Some(data) = raw_res {
+                    fs::write(raw_path(raw_dir, entry.id, "res"), data)?;
+                }
+                let mut line = serde_json::to_vec(entry)?;
+                line.push(b'\n');
+                let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
+                index.write_all(&line)?;
+            }
+            Backend::Db(db) => {
+                let id = db.write(entry, raw_req, raw_res)?;
+                self.next_id.fetch_max(id + 1, Ordering::Relaxed);
+            }
         }
-        if let Some(data) = raw_res {
-            fs::write(raw_path(&self.raw_dir, entry.id, "res"), data)?;
-        }
-        let mut line = serde_json::to_vec(entry)?;
-        line.push(b'\n');
-        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-        index.write_all(&line)?;
         Ok(())
     }
 
@@ -135,7 +235,7 @@ impl Store {
     pub fn write_blocked(&self, entry: &serde_json::Value) -> Result<()> {
         let mut line = serde_json::to_vec(entry)?;
         line.push(b'\n');
-        let _index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let _blocked = self.blocked.lock().unwrap_or_else(|e| e.into_inner());
         OpenOptions::new()
             .create(true)
             .append(true)
@@ -144,14 +244,108 @@ impl Store {
         Ok(())
     }
 
-    /// Open (append) the websocket message file for an exchange.
-    pub fn open_ws(&self, id: u64) -> Result<File> {
-        let path = raw_path(&self.raw_dir, id, "ws");
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .with_context(|| format!("Failed to open '{}'", path.display()))
+    /// Start (or continue) the websocket message log of an exchange.
+    pub fn open_ws(&self, id: u64) -> Result<WsWriter> {
+        match &self.backend {
+            Backend::Files { raw_dir, .. } => {
+                let path = raw_path(raw_dir, id, "ws");
+                let file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .with_context(|| format!("Failed to open '{}'", path.display()))?;
+                Ok(WsWriter::File(Mutex::new(file)))
+            }
+            Backend::Db(db) => Ok(WsWriter::Db(db.clone(), id)),
+        }
+    }
+}
+
+/// Appends websocket messages of one exchange, one line each.
+#[derive(Debug)]
+pub enum WsWriter {
+    File(Mutex<File>),
+    Db(Arc<Db>, u64),
+}
+
+impl WsWriter {
+    /// `line` includes its newline.
+    pub fn append(&self, line: &[u8]) -> Result<()> {
+        match self {
+            WsWriter::File(file) => {
+                let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(file.write_all(line)?)
+            }
+            WsWriter::Db(db, id) => db.append_ws(*id, line),
+        }
+    }
+}
+
+/// Reader side of the log, for either format. Needs no running proxy.
+#[derive(Debug)]
+pub enum LogReader {
+    Files(PathBuf),
+    Db(DbReader),
+}
+
+impl LogReader {
+    pub fn open(dir: &Path) -> Result<Self> {
+        let db = dir.join(DB_FILE);
+        if db.exists() {
+            Ok(Self::Db(DbReader::open(&db)?))
+        } else {
+            Ok(Self::Files(dir.to_path_buf()))
+        }
+    }
+
+    /// Call `f` for the exchanges in id order until it returns false. The prefilter is only a
+    /// hint: `f` can still see exchanges it does not match.
+    pub fn for_each(
+        &self,
+        prefilter: &Prefilter,
+        newest_first: bool,
+        f: &mut dyn FnMut(IndexEntry) -> Result<bool>,
+    ) -> Result<()> {
+        match self {
+            Self::Db(db) => db.for_each(prefilter, newest_first, f),
+            Self::Files(dir) => {
+                let mut entries = read_index_file(dir)?;
+                if newest_first {
+                    entries.reverse();
+                }
+                for e in entries {
+                    if !f(e)? {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn entry(&self, id: u64) -> Result<Option<IndexEntry>> {
+        match self {
+            Self::Db(db) => db.entry(id),
+            Self::Files(dir) => Ok(read_index_file(dir)?.into_iter().find(|e| e.id == id)),
+        }
+    }
+
+    /// The stored bytes of one part, `None` when there are none.
+    pub fn raw(&self, id: u64, part: Part) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Db(db) => db.raw(id, part),
+            Self::Files(dir) => Ok(fs::read(raw_path(&dir.join(RAW_DIR), id, part.ext())).ok()),
+        }
+    }
+
+    /// Where a part is stored as a file. Always `None` for SQLite.
+    pub fn file(&self, id: u64, part: Part) -> Option<PathBuf> {
+        match self {
+            Self::Db(_) => None,
+            Self::Files(dir) => {
+                Some(raw_path(&dir.join(RAW_DIR), id, part.ext())).filter(|p| p.exists())
+            }
+        }
     }
 }
 
@@ -159,8 +353,18 @@ pub fn raw_path(raw_dir: &Path, id: u64, ext: &str) -> PathBuf {
     raw_dir.join(format!("{id:06}.{ext}"))
 }
 
-/// Read every parseable line of the index. A torn last line (proxy killed mid-write) is skipped.
+/// Every exchange in the log, in id order.
 pub fn read_index(dir: &Path) -> Result<Vec<IndexEntry>> {
+    let mut entries = vec![];
+    LogReader::open(dir)?.for_each(&Prefilter::default(), false, &mut |e| {
+        entries.push(e);
+        Ok(true)
+    })?;
+    Ok(entries)
+}
+
+/// Read every parseable line of the index. A torn last line (proxy killed mid-write) is skipped.
+fn read_index_file(dir: &Path) -> Result<Vec<IndexEntry>> {
     let path = dir.join(INDEX_FILE);
     let file = File::open(&path).with_context(|| {
         format!(
@@ -221,19 +425,30 @@ mod tests {
         }
     }
 
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("proxyfor-store-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn write_three(store: &Store) {
+        for _ in 0..3 {
+            let id = store.alloc_id();
+            store
+                .write(&entry(id), Some(b"GET / HTTP/1.1\r\n\r\n"), None)
+                .unwrap();
+        }
+    }
+
+    fn ids(dir: &Path) -> Vec<u64> {
+        read_index(dir).unwrap().iter().map(|v| v.id).collect()
+    }
+
     #[test]
     fn ids_continue_after_reopen() {
-        let dir = std::env::temp_dir().join(format!("proxyfor-store-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        {
-            let store = Store::open(&dir).unwrap();
-            for _ in 0..3 {
-                let id = store.alloc_id();
-                store
-                    .write(&entry(id), Some(b"GET / HTTP/1.1\r\n\r\n"), None)
-                    .unwrap();
-            }
-        }
+        let dir = temp_dir("files");
+        write_three(&Store::open_as(&dir, LogFormat::Files).unwrap());
         // a torn last line must not break reading
         let mut index = OpenOptions::new()
             .append(true)
@@ -243,10 +458,80 @@ mod tests {
         // an orphan raw file (killed before the index line) must not get its id reused
         fs::write(raw_path(&dir.join(RAW_DIR), 7, "req"), b"x").unwrap();
 
+        // a folder with a file log keeps its format
+        let store = Store::open(&dir).unwrap();
+        assert_eq!(store.format(), LogFormat::Files);
+        assert_eq!(store.alloc_id(), 8);
+        assert_eq!(ids(&dir), vec![1, 2, 3]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ids_continue_after_reopen_sqlite() {
+        let dir = temp_dir("sqlite");
+        let store = Store::open(&dir).unwrap();
+        assert_eq!(store.format(), LogFormat::Sqlite);
+        write_three(&store);
+        // websocket messages of an exchange that never finished: its id must not be reused
+        store.open_ws(7).unwrap().append(b"{}\n").unwrap();
+        drop(store);
+
         let store = Store::open(&dir).unwrap();
         assert_eq!(store.alloc_id(), 8);
-        let ids: Vec<u64> = read_index(&dir).unwrap().iter().map(|v| v.id).collect();
-        assert_eq!(ids, vec![1, 2, 3]);
+        assert_eq!(ids(&dir), vec![1, 2, 3]);
+        assert!(!dir.join(RAW_DIR).exists() && !dir.join(INDEX_FILE).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formats_do_not_mix() {
+        let dir = temp_dir("mix-files");
+        write_three(&Store::open_as(&dir, LogFormat::Files).unwrap());
+        assert!(Store::open_as(&dir, LogFormat::Sqlite).is_err());
+        assert!(!dir.join(DB_FILE).exists());
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("mix-sqlite");
+        write_three(&Store::open_as(&dir, LogFormat::Sqlite).unwrap());
+        assert!(Store::open_as(&dir, LogFormat::Files).is_err());
+        assert!(!dir.join(INDEX_FILE).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two proxies on one folder hand out the same ids. Nothing may be lost or overwritten.
+    #[test]
+    fn a_taken_id_gets_the_next_free_one() {
+        let dir = temp_dir("taken");
+        let a = Store::open(&dir).unwrap();
+        let b = Store::open(&dir).unwrap();
+        write_three(&a);
+        write_three(&b);
+        assert_eq!(ids(&dir), vec![1, 2, 3, 4, 5, 6]);
+        assert!(b.alloc_id() >= 7);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn equal_bodies_are_stored_once() {
+        let dir = temp_dir("dedup");
+        let store = Store::open(&dir).unwrap();
+        let body = "function f(){return 1}\n".repeat(20_000);
+        for n in 0..50 {
+            let id = store.alloc_id();
+            let raw = format!("HTTP/1.1 200 OK\r\nx-request: {n}\r\n\r\n{body}");
+            store.write(&entry(id), None, Some(raw.as_bytes())).unwrap();
+        }
+        drop(store);
+        let log = LogReader::open(&dir).unwrap();
+        let raw = log.raw(50, Part::Res).unwrap().unwrap();
+        assert_eq!(
+            raw,
+            format!("HTTP/1.1 200 OK\r\nx-request: 49\r\n\r\n{body}").into_bytes()
+        );
+        assert_eq!(log.raw(50, Part::Req).unwrap(), None);
+        assert_eq!(log.raw(51, Part::Res).unwrap(), None);
+        let size = fs::metadata(dir.join(DB_FILE)).unwrap().len();
+        assert!(size < body.len() as u64, "{size} bytes");
         let _ = fs::remove_dir_all(&dir);
     }
 }

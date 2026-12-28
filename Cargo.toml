@@ -43,6 +43,9 @@ url = "2.5.0"
 log = "0.4.22"
 simplelog = "0.12.2"
 shell-words = "1.1.0"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+zstd = "0.13"
+ring = "0.17"
 
 
 

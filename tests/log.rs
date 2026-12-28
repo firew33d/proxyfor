@@ -11,7 +11,7 @@ use proxyfor::{
     query::{Filter, LogDir, SearchOptions},
     scope::Scope,
     server::ServerBuilder,
-    store::{read_index, IndexEntry, Store},
+    store::{read_index, IndexEntry, LogFormat, Part, Store},
 };
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -25,6 +25,36 @@ fn temp_dir(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
+
+fn stored_text(dir: &std::path::Path, id: u64, part: Part) -> Result<String> {
+    Ok(String::from_utf8(LogDir::new(dir).raw(id, part, false)?)?)
+}
+
+/// Run every test against both log formats.
+macro_rules! both_formats {
+    ($($name:ident),* $(,)?) => {
+        mod sqlite {
+            $(#[tokio::test]
+            async fn $name() -> anyhow::Result<()> {
+                super::$name(super::LogFormat::Sqlite).await
+            })*
+        }
+        mod files {
+            $(#[tokio::test]
+            async fn $name() -> anyhow::Result<()> {
+                super::$name(super::LogFormat::Files).await
+            })*
+        }
+    };
+}
+
+both_formats!(
+    logs_and_queries_exchanges,
+    scope_limits_logging_not_forwarding,
+    body_cap_truncates,
+    connect_tunnel_inherits_proxy_auth_agent,
+    websocket_messages_logged,
+);
 
 /// Exchanges are written in the background; wait until `n` are in the index.
 async fn wait_for(dir: &std::path::Path, n: usize) -> Vec<IndexEntry> {
@@ -41,10 +71,11 @@ async fn wait_for(dir: &std::path::Path, n: usize) -> Vec<IndexEntry> {
 
 async fn start_logging_proxy(
     dir: &PathBuf,
+    format: LogFormat,
     scope: Scope,
     limits: CaptureLimits,
 ) -> Result<(std::net::SocketAddr, tokio::sync::oneshot::Sender<()>)> {
-    let store = Arc::new(Store::open(dir)?);
+    let store = Arc::new(Store::open_as(dir, format)?);
     let server = ServerBuilder::new(build_ca()?)
         .store(Some(store))
         .scope(scope)
@@ -53,12 +84,11 @@ async fn start_logging_proxy(
     run_proxy_server(server).await
 }
 
-#[tokio::test]
-async fn logs_and_queries_exchanges() -> Result<()> {
-    let dir = temp_dir("basic");
+async fn logs_and_queries_exchanges(format: LogFormat) -> Result<()> {
+    let dir = temp_dir(&format!("basic-{format:?}"));
     let (server_addr, stop_server) = start_http_server().await?;
     let (proxy_addr, stop_proxy) =
-        start_logging_proxy(&dir, Scope::all(), CaptureLimits::default()).await?;
+        start_logging_proxy(&dir, format, Scope::all(), CaptureLimits::default()).await?;
     let client = build_proxy_client(&proxy_addr.to_string())?;
     let base = format!("http://localhost:{}", server_addr.port());
 
@@ -95,19 +125,19 @@ async fn logs_and_queries_exchanges() -> Result<()> {
     assert_eq!(hello.host, "localhost");
     assert_eq!(hello.path, "/hello");
 
-    let raw_req = std::fs::read_to_string(dir.join("raw/000001.req"))?;
+    let raw_req = stored_text(&dir, 1, Part::Req)?;
     assert!(raw_req.starts_with("GET /hello HTTP/1.1\r\n"));
     // the agent tag is stripped from what was logged (and forwarded)
     assert!(!raw_req.to_lowercase().contains("x-cleave-agent"));
 
     // gzip response is stored decoded
-    let raw_gzip = std::fs::read_to_string(dir.join("raw/000003.res"))?;
+    let raw_gzip = stored_text(&dir, 3, Part::Res)?;
     assert!(raw_gzip.ends_with(HELLO_WORLD));
 
     // media bodies are skipped but the exchange is logged
     let image = &entries[4];
     assert_eq!(image.res_skipped.as_deref(), Some("media"));
-    let raw_image = std::fs::read(dir.join("raw/000005.res"))?;
+    let raw_image = LogDir::new(&dir).raw(5, Part::Res, false)?;
     assert!(!raw_image.windows(4).any(|w| w == b"PNG "));
 
     let log = LogDir::new(&dir);
@@ -195,10 +225,21 @@ async fn logs_and_queries_exchanges() -> Result<()> {
         .as_str()
         .unwrap()
         .contains("needle-in-body"));
-    assert!(shown["files"]["req"]
-        .as_str()
-        .unwrap()
-        .ends_with("000002.req"));
+    match format {
+        LogFormat::Files => assert!(shown["files"]["req"]
+            .as_str()
+            .unwrap()
+            .ends_with("000002.req")),
+        _ => {
+            assert!(shown["files"].as_object().unwrap().is_empty());
+            assert!(shown["export"].as_str().unwrap().contains("export 2"));
+        }
+    }
+    assert_eq!(
+        dir.join("raw").exists(),
+        format == LogFormat::Files,
+        "only the file format writes raw files"
+    );
     let md = log.show(2, "all", 8192, true)?;
     assert!(md.contains("## Request") && md.contains("## Response"));
     let curl = log.curl(2, None)?;
@@ -220,12 +261,16 @@ async fn logs_and_queries_exchanges() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn scope_limits_logging_not_forwarding() -> Result<()> {
-    let dir = temp_dir("scope");
+async fn scope_limits_logging_not_forwarding(format: LogFormat) -> Result<()> {
+    let dir = temp_dir(&format!("scope-{format:?}"));
     let (server_addr, stop_server) = start_http_server().await?;
-    let (proxy_addr, stop_proxy) =
-        start_logging_proxy(&dir, Scope::parse("127.0.0.1\n"), CaptureLimits::default()).await?;
+    let (proxy_addr, stop_proxy) = start_logging_proxy(
+        &dir,
+        format,
+        Scope::parse("127.0.0.1\n"),
+        CaptureLimits::default(),
+    )
+    .await?;
     let client = build_proxy_client(&proxy_addr.to_string())?;
 
     // out of scope: forwarded, not logged
@@ -257,15 +302,14 @@ async fn scope_limits_logging_not_forwarding() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn body_cap_truncates() -> Result<()> {
-    let dir = temp_dir("cap");
+async fn body_cap_truncates(format: LogFormat) -> Result<()> {
+    let dir = temp_dir(&format!("cap-{format:?}"));
     let (server_addr, stop_server) = start_http_server().await?;
     let limits = CaptureLimits {
         max_body: 10,
         log_media: false,
     };
-    let (proxy_addr, stop_proxy) = start_logging_proxy(&dir, Scope::all(), limits).await?;
+    let (proxy_addr, stop_proxy) = start_logging_proxy(&dir, format, Scope::all(), limits).await?;
     let client = build_proxy_client(&proxy_addr.to_string())?;
 
     let body = "0123456789abcdefghij";
@@ -282,7 +326,7 @@ async fn body_cap_truncates() -> Result<()> {
     assert!(e.req_truncated && e.res_truncated);
     assert_eq!(e.req_size, 20);
     assert_eq!(e.res_size, 20);
-    let raw = std::fs::read_to_string(dir.join("raw/000001.res"))?;
+    let raw = stored_text(&dir, 1, Part::Res)?;
     assert!(raw.ends_with("\r\n\r\n0123456789"));
 
     let _ = stop_server.send(());
@@ -292,12 +336,11 @@ async fn body_cap_truncates() -> Result<()> {
 }
 
 /// The agent tag from the proxy-auth username of a CONNECT tunnel applies to the requests inside it.
-#[tokio::test]
-async fn connect_tunnel_inherits_proxy_auth_agent() -> Result<()> {
-    let dir = temp_dir("connect");
+async fn connect_tunnel_inherits_proxy_auth_agent(format: LogFormat) -> Result<()> {
+    let dir = temp_dir(&format!("connect-{format:?}"));
     let (server_addr, stop_server) = start_http_server().await?;
     let (proxy_addr, stop_proxy) =
-        start_logging_proxy(&dir, Scope::all(), CaptureLimits::default()).await?;
+        start_logging_proxy(&dir, format, Scope::all(), CaptureLimits::default()).await?;
 
     let mut stream = TcpStream::connect(proxy_addr).await?;
     let connect = format!(
@@ -318,7 +361,7 @@ async fn connect_tunnel_inherits_proxy_auth_agent() -> Result<()> {
     let entries = wait_for(&dir, 1).await;
     assert_eq!(entries[0].agent.as_deref(), Some("exploiter-2"));
     assert_eq!(entries[0].path, "/hello");
-    let raw = std::fs::read_to_string(dir.join("raw/000001.req"))?;
+    let raw = stored_text(&dir, 1, Part::Req)?;
     assert!(!raw.to_lowercase().contains("proxy-authorization"));
 
     let _ = stop_server.send(());
@@ -327,15 +370,14 @@ async fn connect_tunnel_inherits_proxy_auth_agent() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn websocket_messages_logged() -> Result<()> {
+async fn websocket_messages_logged(format: LogFormat) -> Result<()> {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    let dir = temp_dir("ws");
+    let dir = temp_dir(&format!("ws-{format:?}"));
     let (server_addr, stop_server) = start_http_server().await?;
     let (proxy_addr, stop_proxy) =
-        start_logging_proxy(&dir, Scope::all(), CaptureLimits::default()).await?;
+        start_logging_proxy(&dir, format, Scope::all(), CaptureLimits::default()).await?;
 
     let mut stream = TcpStream::connect(proxy_addr).await?;
     http_connect_tokio(

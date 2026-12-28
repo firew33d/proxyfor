@@ -1,19 +1,21 @@
-//! Read side of the traffic log, behind `proxyfor log …`. Works on the files only, so it needs no
-//! running proxy. Output is JSON lines by default (one object per line), or short text rows.
+//! Read side of the traffic log, behind `proxyfor log …`. Works on the log folder only, so it needs
+//! no running proxy. Output is JSON lines by default (one object per line), or short text rows.
 
 use crate::{
+    db::{DbReader, Prefilter, DB_FILE},
     scope::host_matches,
-    store::{raw_path, read_index, IndexEntry, RAW_DIR},
+    store::{IndexEntry, LogReader, Part},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
 use fancy_regex::Regex;
 use serde_json::{json, Map, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
+    fs,
     path::{Path, PathBuf},
 };
-use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
+use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime, UtcOffset};
 
 /// Filters shared by `list`, `search`, `hosts` and `endpoints`. Every set filter must match.
 #[derive(Debug, Default, Clone)]
@@ -96,6 +98,20 @@ impl Filter {
 }
 
 impl CompiledFilter {
+    /// The part of the filter SQLite can apply. Never stricter than [`CompiledFilter::matches`].
+    fn prefilter(&self) -> Prefilter {
+        Prefilter {
+            after_id: self.after_id,
+            since: self.since.and_then(|since| {
+                let since = since.to_offset(UtcOffset::UTC).format(&Rfc3339).ok()?;
+                since.get(..19).map(str::to_string)
+            }),
+            methods: self.methods.clone(),
+            statuses: self.statuses.clone(),
+            errors: self.errors,
+        }
+    }
+
     fn matches(&self, e: &IndexEntry) -> bool {
         if !self.hosts.is_empty() && !self.hosts.iter().any(|p| host_matches(p, &e.host)) {
             return false;
@@ -263,37 +279,41 @@ impl LogDir {
         }
     }
 
-    fn entries(&self, filter: &Filter) -> Result<Vec<IndexEntry>> {
-        let f = filter.compile()?;
-        Ok(read_index(&self.dir)?
-            .into_iter()
-            .filter(|e| f.matches(e))
-            .collect())
+    fn open(&self) -> Result<LogReader> {
+        LogReader::open(&self.dir)
     }
 
-    fn entry(&self, id: u64) -> Result<IndexEntry> {
-        read_index(&self.dir)?
-            .into_iter()
-            .find(|e| e.id == id)
+    fn entry(&self, log: &LogReader, id: u64) -> Result<IndexEntry> {
+        log.entry(id)?
             .ok_or_else(|| anyhow!("No exchange with id {id}"))
     }
 
-    fn raw_file(&self, id: u64, ext: &str) -> PathBuf {
-        raw_path(&self.dir.join(RAW_DIR), id, ext)
-    }
-
-    fn read_raw(&self, id: u64, ext: &str) -> Option<Vec<u8>> {
-        std::fs::read(self.raw_file(id, ext)).ok()
+    /// Call `f` for every matching exchange, oldest first.
+    fn for_each(&self, filter: &Filter, mut f: impl FnMut(IndexEntry)) -> Result<()> {
+        let filter = filter.compile()?;
+        self.open()?.for_each(&filter.prefilter(), false, &mut |e| {
+            if filter.matches(&e) {
+                f(e);
+            }
+            Ok(true)
+        })
     }
 
     /// The most recent `limit` matching exchanges, oldest first.
     pub fn list(&self, filter: &Filter, limit: usize, text: bool) -> Result<String> {
-        let entries = self.entries(filter)?;
-        let start = entries.len().saturating_sub(limit);
-        let lines: Vec<String> = entries[start..]
-            .iter()
-            .map(|e| if text { entry_line(e) } else { to_json_line(e) })
-            .collect();
+        let filter = filter.compile()?;
+        let mut lines: Vec<String> = vec![];
+        self.open()?.for_each(&filter.prefilter(), true, &mut |e| {
+            if lines.len() < limit && filter.matches(&e) {
+                lines.push(if text {
+                    entry_line(&e)
+                } else {
+                    to_json_line(&e)
+                });
+            }
+            Ok(lines.len() < limit)
+        })?;
+        lines.reverse();
         Ok(lines.join("\n"))
     }
 
@@ -305,22 +325,31 @@ impl LogDir {
         } else {
             TextMatcher::plain(pattern, opts.ignore_case)
         };
-        let parts: &[&str] = match opts.part.as_str() {
-            "req" => &["req"],
-            "res" => &["res"],
-            "ws" => &["ws"],
-            "all" | "both" | "" => &["req", "res", "ws"],
+        let parts: &[Part] = match opts.part.as_str() {
+            "req" => &[Part::Req],
+            "res" => &[Part::Res],
+            "ws" => &[Part::Ws],
+            "all" | "both" | "" => &Part::ALL,
             other => bail!("Invalid --in '{other}' (use req, res, ws or all)"),
         };
         let mut results = vec![];
-        let entries = self.entries(filter)?;
-        for e in entries.iter().rev() {
+        let filter = filter.compile()?;
+        let log = self.open()?;
+        let mut bodies = BodyMatches::default();
+        log.for_each(&filter.prefilter(), true, &mut |e| {
             if results.len() >= opts.limit {
-                break;
+                return Ok(false);
+            }
+            if !filter.matches(&e) {
+                return Ok(true);
             }
             let mut hits = vec![];
             for part in parts {
-                let Some(data) = self.read_raw(e.id, part) else {
+                let data = match &log {
+                    LogReader::Db(db) => bodies.candidate(db, e.id, *part, &matcher)?,
+                    LogReader::Files(_) => log.raw(e.id, *part)?,
+                };
+                let Some(data) = data else {
                     continue;
                 };
                 let text = String::from_utf8_lossy(&data);
@@ -331,7 +360,7 @@ impl LogDir {
                         break;
                     };
                     hits.push(json!({
-                        "in": part,
+                        "in": part.ext(),
                         "at": s,
                         "snippet": snippet(&text, s, end, opts.context),
                     }));
@@ -342,13 +371,14 @@ impl LogDir {
             if !hits.is_empty() {
                 results.push((e, hits));
             }
-        }
+            Ok(true)
+        })?;
         results.reverse();
         let lines: Vec<String> = results
             .into_iter()
             .map(|(e, hits)| {
                 if opts.text {
-                    let mut out = entry_line(e);
+                    let mut out = entry_line(&e);
                     for h in hits {
                         out.push_str(&format!(
                             "\n    [{}] {}",
@@ -375,20 +405,21 @@ impl LogDir {
 
     /// One exchange in full. Bodies are cut at `max_body` bytes unless `max_body` is 0.
     pub fn show(&self, id: u64, part: &str, max_body: usize, md: bool) -> Result<String> {
-        let e = self.entry(id)?;
+        let log = self.open()?;
+        let e = self.entry(&log, id)?;
         let want = |p: &str| part == "all" || part == "both" || part == p;
         let req = if want("req") {
-            self.read_raw(id, "req").map(|d| render_raw(&d, max_body))
+            log.raw(id, Part::Req)?.map(|d| render_raw(&d, max_body))
         } else {
             None
         };
         let res = if want("res") {
-            self.read_raw(id, "res").map(|d| render_raw(&d, max_body))
+            log.raw(id, Part::Res)?.map(|d| render_raw(&d, max_body))
         } else {
             None
         };
         let ws: Vec<Value> = if e.ws && want("ws") {
-            self.read_raw(id, "ws")
+            log.raw(id, Part::Ws)?
                 .map(|d| {
                     String::from_utf8_lossy(&d)
                         .lines()
@@ -400,12 +431,14 @@ impl LogDir {
             vec![]
         };
         let mut files = Map::new();
-        for ext in ["req", "res", "ws"] {
-            let path = self.raw_file(id, ext);
-            if path.exists() {
-                files.insert(ext.into(), json!(path.display().to_string()));
+        for part in Part::ALL {
+            if let Some(path) = log.file(id, part) {
+                files.insert(part.ext().into(), json!(path.display().to_string()));
             }
         }
+        // SQLite has no files to point at: say how to get them instead.
+        let export = matches!(log, LogReader::Db(_))
+            .then(|| format!("{} export {id} -o DIR", self.command()));
 
         if md {
             let mut out = format!("# {} {} {}\n\n", e.id, e.method, e.url,);
@@ -457,10 +490,16 @@ impl LogDir {
                     out.push_str(&format!("- {k}: {}\n", v.as_str().unwrap_or_default()));
                 }
             }
+            if let Some(export) = export {
+                out.push_str(&format!("\nas files: `{export}`\n"));
+            }
             return Ok(out);
         }
 
         let mut value = json!({ "entry": e, "files": files });
+        if let Some(export) = export {
+            value["export"] = json!(export);
+        }
         if let Some(req) = req {
             value["request"] = json!(req);
         }
@@ -473,11 +512,74 @@ impl LogDir {
         Ok(serde_json::to_string_pretty(&value)?)
     }
 
+    /// `proxyfor log -d DIR`, quoted for a shell.
+    fn command(&self) -> String {
+        format!(
+            "proxyfor log -d {}",
+            shell_words::quote(&self.dir.display().to_string())
+        )
+    }
+
+    /// The exact stored bytes of one part, optionally without the head.
+    pub fn raw(&self, id: u64, part: Part, body_only: bool) -> Result<Vec<u8>> {
+        let mut data = self
+            .open()?
+            .raw(id, part)?
+            .ok_or_else(|| anyhow!("Nothing stored for {} of id {id}", part.ext()))?;
+        if body_only && part != Part::Ws {
+            let body = split_head(&data).1.len();
+            data.drain(..data.len() - body);
+        }
+        Ok(data)
+    }
+
+    /// Write exchanges as `000142.req`, `.res` and `.ws` files into `out`. Never replaces a file
+    /// that has other content.
+    pub fn export(&self, ids: &[u64], out: &Path) -> Result<Vec<PathBuf>> {
+        let log = self.open()?;
+        fs::create_dir_all(out).with_context(|| format!("Failed to create '{}'", out.display()))?;
+        let mut paths = vec![];
+        for id in ids {
+            let before = paths.len();
+            for part in Part::ALL {
+                let Some(data) = log.raw(*id, part)? else {
+                    continue;
+                };
+                let path = crate::store::raw_path(out, *id, part.ext());
+                if path.exists() {
+                    if fs::read(&path)? != data {
+                        bail!("'{}' exists with other content", path.display());
+                    }
+                } else {
+                    fs::write(&path, data)
+                        .with_context(|| format!("Failed to write '{}'", path.display()))?;
+                }
+                paths.push(path);
+            }
+            if paths.len() == before {
+                bail!("No exchange with id {id}");
+            }
+        }
+        Ok(paths)
+    }
+
+    /// Copy the SQLite log to one file, also while a proxy is writing to it.
+    pub fn backup(&self, to: &Path) -> Result<()> {
+        match self.open()? {
+            LogReader::Db(db) => db.backup(to),
+            LogReader::Files(_) => bail!(
+                "'{}' has no SQLite log ({DB_FILE}); copy the folder instead",
+                self.dir.display()
+            ),
+        }
+    }
+
     /// The request as a curl command, optionally sent through a proxy.
     pub fn curl(&self, id: u64, proxy: Option<&str>) -> Result<String> {
-        let e = self.entry(id)?;
-        let data = self
-            .read_raw(id, "req")
+        let log = self.open()?;
+        let e = self.entry(&log, id)?;
+        let data = log
+            .raw(id, Part::Req)?
             .ok_or_else(|| anyhow!("No raw request stored for id {id}"))?;
         let (head, body) = split_head(&data);
         let head = String::from_utf8_lossy(head);
@@ -513,11 +615,17 @@ impl LogDir {
         if !body.is_empty() {
             match std::str::from_utf8(body) {
                 Ok(text) => out.push_str(&format!(" \\\n  --data-raw {}", q(text))),
-                Err(_) => out.push_str(&format!(
-                    " \\\n  --data-binary @<(tail -c {} {})",
-                    body.len(),
-                    q(&self.raw_file(id, "req").display().to_string())
-                )),
+                Err(_) => out.push_str(&match log.file(id, Part::Req) {
+                    Some(file) => format!(
+                        " \\\n  --data-binary @<(tail -c {} {})",
+                        body.len(),
+                        q(&file.display().to_string())
+                    ),
+                    None => format!(
+                        " \\\n  --data-binary @<({} raw {id} --part req --body)",
+                        self.command()
+                    ),
+                }),
             }
             if e.req_truncated {
                 out.push_str("\n# note: the stored request body was truncated");
@@ -532,7 +640,7 @@ impl LogDir {
     /// Hosts seen, busiest first.
     pub fn hosts(&self, filter: &Filter, text: bool) -> Result<String> {
         let mut map: BTreeMap<String, HostStats> = BTreeMap::new();
-        for e in self.entries(filter)? {
+        self.for_each(filter, |e| {
             let v = map.entry(e.host.clone()).or_insert((
                 0,
                 BTreeMap::new(),
@@ -545,7 +653,7 @@ impl LogDir {
             *v.2.entry(status_class(e.status)).or_default() += 1;
             v.3 = v.3.min(e.id);
             v.4 = v.4.max(e.id);
-        }
+        })?;
         let mut rows: Vec<_> = map.into_iter().collect();
         rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0.cmp(&b.0)));
         let lines: Vec<String> = rows
@@ -568,7 +676,7 @@ impl LogDir {
     /// Distinct `METHOD host path` (query stripped), with counts and sample ids.
     pub fn endpoints(&self, filter: &Filter, text: bool) -> Result<String> {
         let mut map: BTreeMap<(String, String, String), EndpointStats> = BTreeMap::new();
-        for e in self.entries(filter)? {
+        self.for_each(filter, |e| {
             let (path, query) = match e.path.split_once('?') {
                 Some((p, q)) => (p.to_string(), Some(q.to_string())),
                 None => (e.path.clone(), None),
@@ -592,7 +700,7 @@ impl LogDir {
                     }
                 }
             }
-        }
+        })?;
         let lines: Vec<String> = map
             .into_iter()
             .map(|((host, path, method), (count, statuses, ids, params))| {
@@ -610,6 +718,49 @@ impl LogDir {
             })
             .collect();
         Ok(lines.join("\n"))
+    }
+}
+
+/// Which bodies of a SQLite log can match a search. One body can belong to thousands of exchanges;
+/// this way it is unpacked and searched once when it doesn't match.
+#[derive(Default)]
+struct BodyMatches(HashMap<i64, bool>);
+
+impl BodyMatches {
+    /// The full text to search, or `None` when it certainly has no match.
+    fn candidate(
+        &mut self,
+        db: &DbReader,
+        id: u64,
+        part: Part,
+        matcher: &TextMatcher,
+    ) -> Result<Option<Vec<u8>>> {
+        // The head ends with a newline, so text without one is either in the head or in the body.
+        // A regex can match across the two: search it on the whole message.
+        let split = matches!(matcher, TextMatcher::Plain { needle, .. } if !needle.contains('\n'));
+        if !split || part == Part::Ws {
+            return db.raw(id, part);
+        }
+        let Some((head, body_id)) = db.head(id, part)? else {
+            return Ok(None);
+        };
+        let in_head = matcher.find(&String::from_utf8_lossy(&head)).is_some();
+        let Some(body_id) = body_id else {
+            return Ok(in_head.then_some(head));
+        };
+        if !in_head && self.0.get(&body_id) == Some(&false) {
+            return Ok(None);
+        }
+        let body = db.body(body_id)?;
+        let in_body = match self.0.get(&body_id) {
+            Some(known) => *known,
+            None => {
+                let found = matcher.find(&String::from_utf8_lossy(&body)).is_some();
+                self.0.insert(body_id, found);
+                found
+            }
+        };
+        Ok((in_head || in_body).then(|| [head, body].concat()))
     }
 }
 

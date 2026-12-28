@@ -5,7 +5,7 @@ use crate::{
     cert::CertificateAuthority,
     rewind::Rewind,
     scope::Scope,
-    store::Store,
+    store::{Store, WsWriter},
 };
 
 use anyhow::{anyhow, Result};
@@ -35,10 +35,8 @@ use hyper_util::{
 use pin_project_lite::pin_project;
 use serde_json::json;
 use std::{
-    fs::File,
-    io::Write,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Arc,
     task::{Context, Poll},
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -790,18 +788,18 @@ fn text_response(status: StatusCode, body: impl Into<String>) -> Response {
     res
 }
 
-/// Appends websocket messages of one exchange to `raw/<id>.ws`, one JSON object per line.
+/// Logs the websocket messages of one exchange, one JSON object per line.
 #[derive(Clone)]
 struct WsLog {
-    file: Arc<Mutex<File>>,
+    out: Arc<WsWriter>,
     max: usize,
 }
 
 impl WsLog {
     fn open(exchange: &Arc<Exchange>, max: usize) -> Option<Self> {
         match exchange.store().open_ws(exchange.id) {
-            Ok(file) => Some(Self {
-                file: Arc::new(Mutex::new(file)),
+            Ok(out) => Some(Self {
+                out: Arc::new(out),
                 max,
             }),
             Err(err) => {
@@ -814,8 +812,9 @@ impl WsLog {
     fn write(&self, value: serde_json::Value) {
         let mut line = value.to_string();
         line.push('\n');
-        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = file.write_all(line.as_bytes());
+        if let Err(err) = self.out.append(line.as_bytes()) {
+            error!("Failed to write a websocket message: {err}");
+        }
     }
 
     fn message(&self, message: &tungstenite::Message, server_to_client: bool) {
