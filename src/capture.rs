@@ -143,7 +143,10 @@ impl Exchange {
             // The writer can be behind; the exchange ended now.
             let end = OffsetDateTime::now_utc();
             let this = self.clone();
-            self.store.queue(async move { this.build(end).await });
+            let bodies =
+                lock(&self.req_body).data.capacity() + lock(&self.res_body).data.capacity();
+            self.store
+                .queue(async move { this.build(end).await }, bodies);
         }
     }
 

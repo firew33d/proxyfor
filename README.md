@@ -188,7 +188,8 @@ copies of a database that a proxy is writing to can be incomplete.
 One background thread writes the log, so a slow disk does not slow down the proxied traffic. A normal
 stop (Ctrl-C, SIGTERM) loses nothing: open streams are stored as far as they came, and a request
 without a response is stored with an error. While another program locks the database or the disk is
-full, exchanges wait in memory and are written later; `proxyfor.log` says so. `kill -9` or a power cut
+full, exchanges wait in memory and are written later; `proxyfor.log` says so. Once 128 MB wait, new
+in-scope requests are held back until the log can be written again. `kill -9` or a power cut
 does not damage the log, but costs the exchanges that were still waiting: usually none or a few.
 
 Response bodies are stored decoded (gzip/br/deflate/zstd removed), but the headers stay exactly as

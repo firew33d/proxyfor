@@ -251,6 +251,11 @@ impl Server {
         }
 
         let exchange = self.start_exchange(&uri, &method, &req, agent.clone());
+        if let Some(exchange) = &exchange {
+            let waiting = Waiting::new(Some(exchange.clone()));
+            exchange.store().room().await;
+            waiting.done();
+        }
 
         if hyper_tungstenite::is_upgrade_request(&req) {
             let uri: Uri = match uri.parse() {

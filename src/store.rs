@@ -24,14 +24,14 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{channel, Receiver, Sender},
         Arc, Mutex,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-use tokio::runtime::Runtime;
+use tokio::{runtime::Runtime, sync::Notify};
 
 pub const INDEX_FILE: &str = "index.jsonl";
 pub const RAW_DIR: &str = "raw";
@@ -236,8 +236,12 @@ impl Record {
 
 /// Work for the writer thread.
 enum Job {
-    Exchange(Pin<Box<dyn Future<Output = Finished> + Send>>),
-    Ws { id: u64, line: Vec<u8> },
+    /// With its size in memory.
+    Exchange(Pin<Box<dyn Future<Output = Finished> + Send>>, usize),
+    Ws {
+        id: u64,
+        line: Vec<u8>,
+    },
     Stop,
 }
 
@@ -246,6 +250,18 @@ const BATCH_RECORDS: usize = 256;
 const BATCH_BYTES: usize = 8 * 1024 * 1024;
 /// On top of the time SQLite waits for a lock itself.
 const RETRY_PAUSE: Duration = Duration::from_secs(1);
+/// New requests wait while more than this is queued. Traffic alone hardly gets here; a database
+/// that stays locked or a full disk does.
+const MAX_QUEUED: usize = 128 * 1024 * 1024;
+/// Rough size of an exchange without its bodies.
+const EXCHANGE_OVERHEAD: usize = 3 * 1024;
+
+/// How much waits to be written.
+#[derive(Debug, Default)]
+struct Backlog {
+    bytes: AtomicUsize,
+    shrunk: Notify,
+}
 
 /// Writer side of the log. Shared by every connection of a running proxy. One thread does all the
 /// writing, in the background, so a slow disk never delays a proxied response.
@@ -256,6 +272,7 @@ pub struct Store {
     backend: Arc<Backend>,
     blocked: Mutex<()>,
     queue: Sender<Job>,
+    backlog: Arc<Backlog>,
     closing: Arc<AtomicBool>,
     writer: Mutex<Option<JoinHandle<usize>>>,
     /// Last field: other writers wait until the database is closed.
@@ -310,12 +327,14 @@ impl Store {
         let next_id = Arc::new(AtomicU64::new(max_id + 1));
         let backend = Arc::new(backend);
         let closing = Arc::new(AtomicBool::new(false));
+        let backlog = Arc::new(Backlog::default());
         let (queue, jobs) = channel();
         let writer = Writer {
             jobs,
             runtime: tokio::runtime::Builder::new_current_thread().build()?,
             backend: backend.clone(),
             next_id: next_id.clone(),
+            backlog: backlog.clone(),
             closing: closing.clone(),
             _lock: lock.clone(),
         };
@@ -328,6 +347,7 @@ impl Store {
             backend,
             blocked: Mutex::new(()),
             queue,
+            backlog,
             closing,
             writer: Mutex::new(Some(writer)),
             _lock: lock,
@@ -369,9 +389,29 @@ impl Store {
         }
     }
 
-    /// Store an exchange in the background. The future runs on the writer thread.
-    pub fn queue(&self, exchange: impl Future<Output = Finished> + Send + 'static) {
-        if self.queue.send(Job::Exchange(Box::pin(exchange))).is_err() {
+    /// Wait until the queue has room for another exchange, which keeps memory bounded when the log
+    /// can't be written for a while.
+    pub async fn room(&self) {
+        loop {
+            // Before the check, so a change right after it is not missed
+            let shrunk = self.backlog.shrunk.notified();
+            if self.backlog.bytes.load(Ordering::SeqCst) < MAX_QUEUED {
+                return;
+            }
+            shrunk.await;
+        }
+    }
+
+    /// Store an exchange in the background. The future runs on the writer thread; `bodies` is how
+    /// many bytes of bodies it holds until then.
+    pub fn queue(&self, exchange: impl Future<Output = Finished> + Send + 'static, bodies: usize) {
+        let size = bodies + EXCHANGE_OVERHEAD;
+        self.backlog.bytes.fetch_add(size, Ordering::SeqCst);
+        if self
+            .queue
+            .send(Job::Exchange(Box::pin(exchange), size))
+            .is_err()
+        {
             error!("Failed to write an exchange: the log is closed");
         }
     }
@@ -405,6 +445,7 @@ impl Store {
     /// Append a line, with its newline, to the websocket message log of an exchange, in the
     /// background. An empty one starts the log: a file log has a `.ws` file for every websocket.
     pub fn queue_ws(&self, id: u64, line: Vec<u8>) {
+        self.backlog.bytes.fetch_add(line.len(), Ordering::SeqCst);
         if self.queue.send(Job::Ws { id, line }).is_err() {
             error!("Failed to write a websocket message: the log is closed");
         }
@@ -487,6 +528,7 @@ struct Writer {
     runtime: Runtime,
     backend: Arc<Backend>,
     next_id: Arc<AtomicU64>,
+    backlog: Arc<Backlog>,
     closing: Arc<AtomicBool>,
     /// Last field, as in [`Store`], which can be gone before the last batch is written.
     _lock: Arc<FolderLock>,
@@ -501,11 +543,16 @@ impl Writer {
             open = next.is_some();
             let mut batch = vec![];
             let mut bytes = 0;
+            let mut queued = 0;
             while let Some(job) = next {
-                if matches!(job, Job::Stop) {
-                    open = false;
-                    break;
-                }
+                queued += match &job {
+                    Job::Exchange(_, size) => *size,
+                    Job::Ws { line, .. } => line.len(),
+                    Job::Stop => {
+                        open = false;
+                        break;
+                    }
+                };
                 if let Some(record) = self.prepare(job) {
                     bytes += record.size();
                     batch.push(record);
@@ -516,6 +563,8 @@ impl Writer {
                 next = self.jobs.try_recv().ok();
             }
             let lost = self.write(batch);
+            self.backlog.bytes.fetch_sub(queued, Ordering::SeqCst);
+            self.backlog.shrunk.notify_waiters();
             if lost > 0 {
                 let rest = self.jobs.try_iter().filter(|j| !matches!(j, Job::Stop));
                 return lost + rest.count();
@@ -527,7 +576,7 @@ impl Writer {
     fn prepare(&self, job: Job) -> Option<Record> {
         match job {
             // Decoding a hostile body may crash. That must not end the log.
-            Job::Exchange(exchange) => {
+            Job::Exchange(exchange, _) => {
                 match catch_unwind(AssertUnwindSafe(|| self.runtime.block_on(exchange))) {
                     Ok(exchange) => Some(Record::Exchange(Box::new(exchange))),
                     Err(_) => {
@@ -921,7 +970,7 @@ mod tests {
         let start = std::time::Instant::now();
         for _ in 0..5 {
             let id = store.alloc_id();
-            store.queue(async move { finished(id) });
+            store.queue(async move { finished(id) }, 0);
         }
         store.queue_ws(3, b"{}\n".to_vec());
         // whoever hands over a record never waits for the lock
@@ -934,6 +983,25 @@ mod tests {
         assert_eq!(ids(&dir), vec![1, 2, 3, 4, 5]);
         let ws = LogReader::open(&dir).unwrap().raw(3, Part::Ws).unwrap();
         assert_eq!(ws.as_deref(), Some(&b"{}\n"[..]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn new_requests_wait_while_too_much_is_queued() {
+        let dir = temp_dir("backlog");
+        let store = Store::open(&dir).unwrap();
+        let other = lock_database(&store);
+        let wait = Duration::from_millis(100);
+        store.queue(async { finished(1) }, MAX_QUEUED / 2);
+        assert!(tokio::time::timeout(wait, store.room()).await.is_ok());
+        store.queue(async { finished(2) }, MAX_QUEUED / 2);
+        assert!(tokio::time::timeout(wait, store.room()).await.is_err());
+
+        other.execute_batch("COMMIT").unwrap();
+        let wait = Duration::from_secs(10);
+        assert!(tokio::time::timeout(wait, store.room()).await.is_ok());
+        store.close().unwrap();
+        assert_eq!(ids(&dir), vec![1, 2]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -951,7 +1019,7 @@ mod tests {
         limit(1);
         let mut big = finished(1);
         big.raw_res = Some([b"HTTP/1.1 200 OK\r\n\r\n".to_vec(), noise(100_000)].concat());
-        store.queue(async move { big });
+        store.queue(async move { big }, 100_000);
         std::thread::sleep(Duration::from_millis(300));
         assert!(ids(&dir).is_empty());
         limit(1_000_000);
@@ -976,8 +1044,8 @@ mod tests {
         let dir = temp_dir("locked-stop");
         let store = Store::open(&dir).unwrap();
         let other = lock_database(&store);
-        store.queue(async { finished(1) });
-        store.queue(async { finished(2) });
+        store.queue(async { finished(1) }, 0);
+        store.queue(async { finished(2) }, 0);
         let err = store.close().unwrap_err().to_string();
         assert!(err.starts_with("2 records"), "{err}");
         drop(other);
@@ -988,8 +1056,8 @@ mod tests {
     fn a_crash_while_preparing_does_not_end_the_log() {
         let dir = temp_dir("crash");
         let store = Store::open(&dir).unwrap();
-        store.queue(async { panic!("expected by the test") });
-        store.queue(async { finished(2) });
+        store.queue(async { panic!("expected by the test") }, 0);
+        store.queue(async { finished(2) }, 0);
         store.close().unwrap();
         assert_eq!(ids(&dir), vec![2]);
         let _ = fs::remove_dir_all(&dir);
