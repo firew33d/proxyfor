@@ -639,7 +639,7 @@ impl LogDir {
 
         let mut out = format!("curl {}", q(&e.url));
         if e.method != "GET" || !body.is_empty() {
-            out.push_str(&format!(" \\\n  -X {}", e.method));
+            out.push_str(&format!(" \\\n  -X {}", q(&e.method)));
         }
         let mut compressed = false;
         for line in head.lines().skip(1) {

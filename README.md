@@ -136,6 +136,9 @@ Filters for `list`, `search`, `hosts` and `endpoints`:
 A new log folder uses SQLite. A folder that already holds a file log keeps the file format, so
 nothing changes for it until you import it. All `log` commands work on both.
 
+One proxy (or import) writes to a folder at a time. A second one waits a few seconds, in case the
+first is just stopping, and then refuses to start.
+
 **SQLite**, one database plus its temporary `-wal` and `-shm` files while in use:
 
 ```text
@@ -163,13 +166,13 @@ To convert a file log, stop its proxy, import, and start the proxy again:
 proxyfor log -d ./proxy import --from ./proxy     # or another folder after -d
 ```
 
+The import compares every exchange and raw file with the copy, and only a complete match gets the
+name `traffic.db`. The old files are never changed. Delete them yourself when nothing links to them
+any more. An import can be repeated: it adds what is missing, or changes nothing if anything differs.
+
 From then on, new exchanges are only in the database: there is no `raw/000142.req` for them, use
 `log export`. Never start a proxyfor older than this format in that folder. It would go on with the
 files and give ids a second time.
-
-The import then compares every exchange and raw file with the copy, and only a complete match gets
-the name `traffic.db`. The old files are never changed. Delete them yourself when nothing links to
-them any more. An import can be repeated: it adds what is missing.
 
 To go back to files, stop the proxy and write them to a new folder:
 
@@ -179,8 +182,8 @@ proxyfor log -d ./proxy list -n 1000000000 > ./files/index.jsonl
 jq .id ./files/index.jsonl | xargs proxyfor log -d ./proxy export -o ./files/raw > /dev/null
 ```
 
-Copy a SQLite log with `proxyfor log backup -o FILE`; `log -d FILE` reads the copy. Plain file copies of a database that a proxy is
-writing to can be incomplete. A normal stop (Ctrl-C, SIGTERM) loses nothing. `kill -9`
+Copy a SQLite log with `proxyfor log backup -o FILE`; `log -d FILE` reads the copy. Plain file
+copies of a database that a proxy is writing to can be incomplete. A normal stop (Ctrl-C, SIGTERM) loses nothing. `kill -9`
 or a power cut does not damage the log, but can cost the last exchanges that were not written yet:
 usually none or a few, more when thousands of requests per second are coming in.
 
