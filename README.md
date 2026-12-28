@@ -99,8 +99,9 @@ Devices can also get the certificate by browsing to <http://proxyfor.local> thro
 
 ## Query the log
 
-Every `log` command reads `-d DIR` (`$PROXYFOR_LOG_DIR`, default `./proxy`) and prints JSON lines.
-Pass `--text` for short rows.
+Every `log` command reads `-d DIR` (`$PROXYFOR_LOG_DIR`, default `./proxy`). `list`, `search`, `hosts`
+and `endpoints` print JSON lines, or short rows with `--text`. `list` shows the newest 50 exchanges and
+`search` the newest 20 matches; `-n` changes that. Notes and warnings go to stderr.
 
 ```sh
 proxyfor log list --host '*.acme.com' --status 4xx --since 10m      # recent matching exchanges
@@ -156,17 +157,29 @@ proxy/
   raw/000123.ws    websocket messages, one JSON object per line
 ```
 
-To convert a file log, stop its proxy and run:
+To convert a file log, stop its proxy, import, and start the proxy again:
 
 ```sh
 proxyfor log -d ./proxy import --from ./proxy     # or another folder after -d
 ```
 
+From then on, new exchanges are only in the database: there is no `raw/000142.req` for them, use
+`log export`. Never start a proxyfor older than this format in that folder. It would go on with the
+files and give ids a second time.
+
 The import then compares every exchange and raw file with the copy, and only a complete match gets
 the name `traffic.db`. The old files are never changed. Delete them yourself when nothing links to
 them any more. An import can be repeated: it adds what is missing.
 
-Copy a SQLite log with `proxyfor log backup -o FILE`. Plain file copies of a database that a proxy is
+To go back to files, stop the proxy and write them to a new folder:
+
+```sh
+mkdir -p ./files/raw
+proxyfor log -d ./proxy list -n 1000000000 > ./files/index.jsonl
+jq .id ./files/index.jsonl | xargs proxyfor log -d ./proxy export -o ./files/raw > /dev/null
+```
+
+Copy a SQLite log with `proxyfor log backup -o FILE`; `log -d FILE` reads the copy. Plain file copies of a database that a proxy is
 writing to can be incomplete. A normal stop (Ctrl-C, SIGTERM) loses nothing. `kill -9`
 or a power cut does not damage the log, but can cost the last exchanges that were not written yet:
 usually none or a few, more when thousands of requests per second are coming in.
