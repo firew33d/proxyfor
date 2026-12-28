@@ -9,7 +9,7 @@ use proxyfor::{
     query::{Filter, LogDir, SearchOptions},
     scope::Scope,
     server::{ServerBuilder, DEFAULT_AGENT_HEADER},
-    store::{LogFormat, Part, Store},
+    store::{not_imported, LogFormat, Part, Store},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -318,6 +318,9 @@ async fn serve(args: ServeArgs) -> Result<()> {
         None => None,
     };
     let log_format = store.as_ref().map(|v| v.format());
+    if let Some(dir) = &args.log_dir {
+        warn_not_imported(dir);
+    }
     let server = ServerBuilder::new(ca)
         .reverse_proxy_url(args.reverse_proxy_url.map(sanitize_reverse_proxy_url))
         .store(store)
@@ -354,6 +357,9 @@ async fn serve(args: ServeArgs) -> Result<()> {
 
 fn run_log(args: LogArgs) -> Result<()> {
     let dir = LogDir::new(&args.dir);
+    if !matches!(args.command, LogCommand::Import { .. }) {
+        warn_not_imported(&args.dir);
+    }
     let out = match args.command {
         LogCommand::List {
             filter,
@@ -380,7 +386,11 @@ fn run_log(args: LogArgs) -> Result<()> {
                 context,
                 text,
             };
-            dir.search(&pattern, &opts, &filter.into())?
+            let (out, stopped) = dir.search_newest(&pattern, &opts, &filter.into())?;
+            if stopped {
+                eprintln!("note: stopped at the newest {limit} matches, older exchanges were not searched (-n N for more)");
+            }
+            out
         }
         LogCommand::Show {
             id,
@@ -392,14 +402,18 @@ fn run_log(args: LogArgs) -> Result<()> {
         LogCommand::Curl { id, proxy } => dir.curl(id, proxy.as_deref())?,
         LogCommand::Raw { id, part, body } => {
             let data = dir.raw(id, part, body)?;
-            return Ok(std::io::stdout().write_all(&data)?);
+            print_notes(dir.gaps(&[id], &[part])?);
+            return print(&data);
         }
-        LogCommand::Export { ids, output } => dir
-            .export(&ids, &output)?
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join("\n"),
+        LogCommand::Export { ids, output } => {
+            let paths = dir.export(&ids, &output)?;
+            print_notes(dir.gaps(&ids, &Part::ALL)?);
+            paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
         LogCommand::Import { from } => run_import(&from, &args.dir)?,
         LogCommand::Backup { output } => {
             dir.backup(&output)?;
@@ -409,9 +423,34 @@ fn run_log(args: LogArgs) -> Result<()> {
         LogCommand::Endpoints { filter, text } => dir.endpoints(&filter.into(), text)?,
     };
     if !out.is_empty() {
-        println!("{out}");
+        print(format!("{out}\n").as_bytes())?;
     }
     Ok(())
+}
+
+/// Write to stdout. A reader that has seen enough (`| head`, `| grep -q`) is not an error.
+fn print(data: &[u8]) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(data).and_then(|()| out.flush()) {
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        ret => Ok(ret?),
+    }
+}
+
+fn print_notes(notes: Vec<String>) {
+    for note in notes {
+        eprintln!("note: {note}");
+    }
+}
+
+fn warn_not_imported(dir: &Path) {
+    if let Some(id) = not_imported(dir) {
+        let dir = shell_words::quote(&dir.display().to_string()).to_string();
+        eprintln!(
+            "warning: the file log in {dir} has exchanges that {DB_FILE} lacks (newest: id {id}). They are \
+             not shown. Restart the proxy that writes them, then: proxyfor log -d {dir} import --from {dir}"
+        );
+    }
 }
 
 fn run_import(from: &Path, to: &Path) -> Result<String> {
@@ -469,7 +508,7 @@ fn run_ca(command: CaCommand) -> Result<()> {
             match output {
                 Some(path) => fs::write(&path, data)
                     .with_context(|| format!("Failed to write '{}'", path.display()))?,
-                None => std::io::stdout().write_all(&data)?,
+                None => print(&data)?,
             }
         }
     }

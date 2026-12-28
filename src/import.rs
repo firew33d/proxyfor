@@ -194,7 +194,8 @@ fn check_ids(source: &Source, db: &DbReader, report: &mut ImportReport) -> Resul
         report.exchanges += 1;
         if !seen.insert(entry.id) {
             bail!(
-                "The file log has two exchanges with id {}, which SQLite can't hold",
+                "The file log has two exchanges with id {} (two proxies wrote to it?), which SQLite can't \
+                 hold. Nothing was changed: keep using the file log here",
                 entry.id
             );
         }

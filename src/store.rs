@@ -18,7 +18,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -290,12 +290,22 @@ pub enum LogReader {
 
 impl LogReader {
     pub fn open(dir: &Path) -> Result<Self> {
-        let db = dir.join(DB_FILE);
-        if db.exists() {
-            Ok(Self::Db(DbReader::open(&db)?))
+        // A backup is one file with any name
+        let db = if dir.is_file() {
+            dir.to_path_buf()
         } else {
-            Ok(Self::Files(dir.to_path_buf()))
+            dir.join(DB_FILE)
+        };
+        if db.exists() {
+            return Ok(Self::Db(DbReader::open(&db)?));
         }
+        if !dir.join(INDEX_FILE).exists() {
+            bail!(
+                "No traffic log at '{}': no {DB_FILE} or {INDEX_FILE} (is the proxy logging to this folder?)",
+                dir.display()
+            );
+        }
+        Ok(Self::Files(dir.to_path_buf()))
     }
 
     /// Call `f` for the exchanges in id order until it returns false. The prefilter is only a
@@ -347,6 +357,30 @@ impl LogReader {
             }
         }
     }
+}
+
+/// The newest exchange of the file log in `dir` when its SQLite log does not have it. Then a proxy
+/// still wrote files after the import, and `log` commands, which read the database, miss them.
+pub fn not_imported(dir: &Path) -> Option<u64> {
+    let last = last_index_entry(&dir.join(INDEX_FILE))?;
+    let db = dir.join(DB_FILE);
+    if !db.exists() {
+        return None;
+    }
+    let stored = DbReader::open(&db).ok()?.entry(last.id).ok()?;
+    (stored.as_ref() != Some(&last)).then_some(last.id)
+}
+
+/// The last readable line, from the end of the file: an index can have hundreds of MB.
+fn last_index_entry(path: &Path) -> Option<IndexEntry> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(256 * 1024)))
+        .ok()?;
+    let mut end = vec![];
+    file.read_to_end(&mut end).ok()?;
+    end.rsplit(|b| *b == b'\n')
+        .find_map(|line| serde_json::from_slice(line).ok())
 }
 
 pub fn raw_path(raw_dir: &Path, id: u64, ext: &str) -> PathBuf {

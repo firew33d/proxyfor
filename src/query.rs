@@ -317,9 +317,20 @@ impl LogDir {
         Ok(lines.join("\n"))
     }
 
-    /// Search raw requests/responses. Scans newest first, returns up to `limit` exchanges
-    /// (oldest first), each with up to `max_hits` snippets per part.
+    /// [`LogDir::search_newest`] without the note about older exchanges.
     pub fn search(&self, pattern: &str, opts: &SearchOptions, filter: &Filter) -> Result<String> {
+        Ok(self.search_newest(pattern, opts, filter)?.0)
+    }
+
+    /// Search raw requests/responses. Scans newest first, returns up to `limit` exchanges
+    /// (oldest first), each with up to `max_hits` snippets per part. Also returns whether it stopped
+    /// at `limit` before it had seen every exchange.
+    pub fn search_newest(
+        &self,
+        pattern: &str,
+        opts: &SearchOptions,
+        filter: &Filter,
+    ) -> Result<(String, bool)> {
         let matcher = if opts.regex {
             TextMatcher::regex(pattern, opts.ignore_case)?
         } else {
@@ -333,15 +344,17 @@ impl LogDir {
             other => bail!("Invalid --in '{other}' (use req, res, ws or all)"),
         };
         let mut results = vec![];
+        let mut stopped = false;
         let filter = filter.compile()?;
         let log = self.open()?;
         let mut bodies = BodyMatches::default();
         log.for_each(&filter.prefilter(), true, &mut |e| {
-            if results.len() >= opts.limit {
-                return Ok(false);
-            }
             if !filter.matches(&e) {
                 return Ok(true);
+            }
+            if results.len() >= opts.limit {
+                stopped = true;
+                return Ok(false);
             }
             let mut hits = vec![];
             for part in parts {
@@ -400,11 +413,50 @@ impl LogDir {
                 }
             })
             .collect();
-        Ok(lines.join("\n"))
+        Ok((lines.join("\n"), stopped))
+    }
+
+    /// What is missing in the stored bytes of these exchanges, one line each.
+    pub fn gaps(&self, ids: &[u64], parts: &[Part]) -> Result<Vec<String>> {
+        let entries: Vec<IndexEntry> = match self.open()? {
+            LogReader::Db(db) => ids
+                .iter()
+                .filter_map(|id| db.entry(*id).transpose())
+                .collect::<Result<_>>()?,
+            LogReader::Files(dir) => crate::store::read_index(&dir)?
+                .into_iter()
+                .filter(|e| ids.contains(&e.id))
+                .collect(),
+        };
+        let mut out = vec![];
+        for e in entries {
+            if e.req_truncated && parts.contains(&Part::Req) {
+                out.push(format!(
+                    "id {}: the stored request body is cut (serve --max-body)",
+                    e.id
+                ));
+            }
+            if e.res_truncated && parts.contains(&Part::Res) {
+                out.push(format!(
+                    "id {}: the stored response body is cut (serve --max-body)",
+                    e.id
+                ));
+            }
+            if let Some(why) = e.res_skipped.filter(|_| parts.contains(&Part::Res)) {
+                out.push(format!(
+                    "id {}: the response body was not stored ({why}; serve --log-media)",
+                    e.id
+                ));
+            }
+        }
+        Ok(out)
     }
 
     /// One exchange in full. Bodies are cut at `max_body` bytes unless `max_body` is 0.
     pub fn show(&self, id: u64, part: &str, max_body: usize, md: bool) -> Result<String> {
+        if !matches!(part, "req" | "res" | "ws" | "all" | "both") {
+            bail!("Invalid --part '{part}' (use req, res, ws or all)");
+        }
         let log = self.open()?;
         let e = self.entry(&log, id)?;
         let want = |p: &str| part == "all" || part == "both" || part == p;
