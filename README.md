@@ -183,9 +183,13 @@ jq .id ./files/index.jsonl | xargs proxyfor log -d ./proxy export -o ./files/raw
 ```
 
 Copy a SQLite log with `proxyfor log backup -o FILE`; `log -d FILE` reads the copy. Plain file
-copies of a database that a proxy is writing to can be incomplete. A normal stop (Ctrl-C, SIGTERM) loses nothing. `kill -9`
-or a power cut does not damage the log, but can cost the last exchanges that were not written yet:
-usually none or a few, more when thousands of requests per second are coming in.
+copies of a database that a proxy is writing to can be incomplete.
+
+One background thread writes the log, so a slow disk does not slow down the proxied traffic. A normal
+stop (Ctrl-C, SIGTERM) loses nothing: open streams are stored as far as they came, and a request
+without a response is stored with an error. While another program locks the database or the disk is
+full, exchanges wait in memory and are written later; `proxyfor.log` says so. `kill -9` or a power cut
+does not damage the log, but costs the exchanges that were still waiting: usually none or a few.
 
 Response bodies are stored decoded (gzip/br/deflate/zstd removed), but the headers stay exactly as
 received. Failed CONNECT tunnels are logged too, for example when a client rejects the CA or pins

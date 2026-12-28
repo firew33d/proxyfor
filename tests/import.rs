@@ -63,17 +63,17 @@ fn fill(store: &Store, count: u64) {
         };
         let e = entry(id);
         if e.ws {
-            let ws = store.open_ws(id).unwrap();
-            ws.append(b"{\"dir\":\"c2s\",\"type\":\"text\",\"data\":\"ping\"}\n")
-                .unwrap();
-            ws.append(b"{\"dir\":\"s2c\",\"type\":\"text\",\"data\":\"pong\"}\n")
-                .unwrap();
+            for (dir, data) in [("c2s", "ping"), ("s2c", "pong")] {
+                let line = serde_json::json!({"dir": dir, "type": "text", "data": data});
+                store.queue_ws(id, format!("{line}\n").into_bytes());
+            }
         }
         let res = e.status.map(|_| res);
         store
             .write(&e, Some(&req), res.as_ref().map(|r| r.as_bytes()))
             .unwrap();
     }
+    store.close().unwrap();
 }
 
 fn files_in(dir: &Path) -> BTreeMap<String, Vec<u8>> {

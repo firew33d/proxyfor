@@ -12,7 +12,7 @@
 //! `head + body` is byte for byte what the file format keeps in `raw/<id>.req` and `raw/<id>.res`.
 //! The database runs in WAL mode, so queries work while a proxy is writing.
 
-use crate::store::{IndexEntry, Part};
+use crate::store::{Finished, IndexEntry, Part, Record};
 
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{
@@ -168,6 +168,27 @@ impl<'a> Message<'a> {
     }
 }
 
+/// What happened to a record.
+#[derive(Debug)]
+pub enum Outcome {
+    /// Stored under this id.
+    Stored(u64),
+    /// Not stored, for a reason that can pass: the database is locked or the disk is full.
+    Retry(ErrorCode),
+    Failed(anyhow::Error),
+}
+
+fn passing(err: &anyhow::Error) -> Option<ErrorCode> {
+    err.downcast_ref::<rusqlite::Error>()?
+        .sqlite_error_code()
+        .filter(|code| {
+            matches!(
+                code,
+                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked | ErrorCode::DiskFull
+            )
+        })
+}
+
 /// Writer side. Shared by every connection of a running proxy.
 #[derive(Debug)]
 pub struct Db {
@@ -221,7 +242,7 @@ impl Db {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -230,39 +251,56 @@ impl Db {
         max_id(&self.lock())
     }
 
-    /// Store one finished exchange in a single transaction and return its id. That is `entry.id`,
-    /// unless another process already used it: then the exchange gets the next free id instead of
-    /// being lost.
-    pub fn write(
-        &self,
-        entry: &IndexEntry,
-        raw_req: Option<&[u8]>,
-        raw_res: Option<&[u8]>,
-    ) -> Result<u64> {
-        // Hashing and compression happen outside the lock.
-        let known = |hash: &Hash| Ok(body_id(&self.lock(), hash)?.is_some());
-        let req = raw_req.map(|d| Message::new(d, known)).transpose()?;
-        let res = raw_res.map(|d| Message::new(d, known)).transpose()?;
+    /// Store records in one transaction. When that fails, each one gets its own, so a record that
+    /// can't be stored does not take the others with it.
+    pub fn write(&self, records: &[Record]) -> Vec<Outcome> {
+        match self.write_all(records) {
+            Ok(ids) => ids.into_iter().map(Outcome::Stored).collect(),
+            Err(err) => match passing(&err) {
+                Some(code) => records.iter().map(|_| Outcome::Retry(code)).collect(),
+                None if records.len() == 1 => vec![Outcome::Failed(err)],
+                None => records.chunks(1).flat_map(|r| self.write(r)).collect(),
+            },
+        }
+    }
 
+    fn write_all(&self, records: &[Record]) -> Result<Vec<u64>> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let taken = tx
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM exchange WHERE id=?1)
-                     OR EXISTS(SELECT 1 FROM raw WHERE id=?1)",
-            )?
-            .query_row([entry.id as i64], |r| r.get::<_, bool>(0))?;
-        let id = if taken { max_id(&tx)? + 1 } else { entry.id };
-        insert_raw(&tx, id, req.as_ref(), res.as_ref())?;
-        insert_entry(&tx, id, entry)?;
+        let ids = records
+            .iter()
+            .map(|record| match record {
+                Record::Exchange(exchange) => write_exchange(&tx, exchange),
+                Record::Ws { id, line } if line.is_empty() => Ok(*id),
+                Record::Ws { id, line } => insert_ws(&tx, *id, line).map(|_| *id),
+            })
+            .collect::<Result<_>>()?;
         tx.commit()?;
-        Ok(id)
+        Ok(ids)
     }
+}
 
-    /// Append one websocket log line (with its newline).
-    pub fn append_ws(&self, id: u64, line: &[u8]) -> Result<()> {
-        insert_ws(&self.lock(), id, line)
-    }
+/// Store a finished exchange and return its id. That is `entry.id`, unless another process already
+/// used it: then the exchange gets the next free id instead of being lost.
+fn write_exchange(conn: &Connection, exchange: &Finished) -> Result<u64> {
+    let known = |hash: &Hash| Ok(body_id(conn, hash)?.is_some());
+    let pack = |raw: &'_ Option<Vec<u8>>| {
+        raw.as_deref()
+            .map(|d| Message::new(d, known).map(Message::into_owned))
+            .transpose()
+    };
+    let (req, res) = (pack(&exchange.raw_req)?, pack(&exchange.raw_res)?);
+    let entry = &exchange.entry;
+    let taken = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM exchange WHERE id=?1)
+                 OR EXISTS(SELECT 1 FROM raw WHERE id=?1)",
+        )?
+        .query_row([entry.id as i64], |r| r.get::<_, bool>(0))?;
+    let id = if taken { max_id(conn)? + 1 } else { entry.id };
+    insert_raw(conn, id, req.as_ref(), res.as_ref())?;
+    insert_entry(conn, id, entry)?;
+    Ok(id)
 }
 
 fn check_version(conn: &Connection, path: &Path) -> Result<i64> {

@@ -1,11 +1,12 @@
 use crate::{
     capture::{
         header_pairs, split_url, version_str, CaptureHandle, CaptureLimits, Exchange, ExchangeMeta,
+        Waiting,
     },
     cert::CertificateAuthority,
     rewind::Rewind,
     scope::Scope,
-    store::{Store, WsWriter},
+    store::Store,
 };
 
 use anyhow::{anyhow, Result};
@@ -274,7 +275,10 @@ impl Server {
             Err(err) => return Ok(self.upstream_error(exchange, err)),
         };
 
-        match self.client.request(proxy_req).await {
+        let waiting = Waiting::new(exchange.clone());
+        let ret = self.client.request(proxy_req).await;
+        waiting.done();
+        match ret {
             Ok(proxy_res) => Ok(self.process_proxy_res(proxy_res, exchange)),
             Err(err) => {
                 let err = match std::error::Error::source(&err) {
@@ -440,7 +444,7 @@ impl Server {
                 let server = self.clone();
                 let ws_log = exchange
                     .as_ref()
-                    .and_then(|ex| WsLog::open(ex, self.limits.max_body));
+                    .map(|ex| WsLog::new(ex, self.limits.max_body));
                 tokio::spawn(async move {
                     let result = match websocket.await {
                         Ok(ws) => server.handle_websocket(ws, req, ws_log.clone()).await,
@@ -791,30 +795,24 @@ fn text_response(status: StatusCode, body: impl Into<String>) -> Response {
 /// Logs the websocket messages of one exchange, one JSON object per line.
 #[derive(Clone)]
 struct WsLog {
-    out: Arc<WsWriter>,
+    store: Arc<Store>,
+    id: u64,
     max: usize,
 }
 
 impl WsLog {
-    fn open(exchange: &Arc<Exchange>, max: usize) -> Option<Self> {
-        match exchange.store().open_ws(exchange.id) {
-            Ok(out) => Some(Self {
-                out: Arc::new(out),
-                max,
-            }),
-            Err(err) => {
-                error!("{err}");
-                None
-            }
+    fn new(exchange: &Exchange, max: usize) -> Self {
+        exchange.store().queue_ws(exchange.id, vec![]);
+        Self {
+            store: exchange.store().clone(),
+            id: exchange.id,
+            max,
         }
     }
 
     fn write(&self, value: serde_json::Value) {
-        let mut line = value.to_string();
-        line.push('\n');
-        if let Err(err) = self.out.append(line.as_bytes()) {
-            error!("Failed to write a websocket message: {err}");
-        }
+        self.store
+            .queue_ws(self.id, format!("{value}\n").into_bytes());
     }
 
     fn message(&self, message: &tungstenite::Message, server_to_client: bool) {

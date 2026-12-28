@@ -12,20 +12,26 @@
 //! IDs are allocated when a logged exchange starts, so they keep start order and survive restarts
 //! (the next id is one past the highest id seen in the database, the index or the raw folder).
 
-use crate::db::{Db, DbReader, Prefilter, DB_FILE};
+use crate::db::{Db, DbReader, Outcome, Prefilter, DB_FILE};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
+    future::Future,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{channel, Receiver, Sender},
         Arc, Mutex,
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
+use tokio::runtime::Runtime;
 
 pub const INDEX_FILE: &str = "index.jsonl";
 pub const RAW_DIR: &str = "raw";
@@ -189,15 +195,71 @@ impl FolderLock {
     }
 }
 
-/// Writer side of the log. Shared by every connection of a running proxy.
+/// A finished exchange as it is stored.
+#[derive(Debug)]
+pub struct Finished {
+    pub entry: IndexEntry,
+    pub raw_req: Option<Vec<u8>>,
+    pub raw_res: Option<Vec<u8>>,
+}
+
+/// One thing to store.
+#[derive(Debug)]
+pub enum Record {
+    Exchange(Box<Finished>),
+    /// A websocket log line, with its newline.
+    Ws {
+        id: u64,
+        line: Vec<u8>,
+    },
+}
+
+impl Record {
+    fn size(&self) -> usize {
+        match self {
+            Record::Exchange(e) => [&e.raw_req, &e.raw_res]
+                .into_iter()
+                .flatten()
+                .map(Vec::len)
+                .sum(),
+            Record::Ws { line, .. } => line.len(),
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Record::Exchange(e) => format!("exchange {}", e.entry.id),
+            Record::Ws { id, .. } => format!("a websocket message of exchange {id}"),
+        }
+    }
+}
+
+/// Work for the writer thread.
+enum Job {
+    Exchange(Pin<Box<dyn Future<Output = Finished> + Send>>),
+    Ws { id: u64, line: Vec<u8> },
+    Stop,
+}
+
+/// Records stored in one go. More waiting work makes larger batches, which cost less per record.
+const BATCH_RECORDS: usize = 256;
+const BATCH_BYTES: usize = 8 * 1024 * 1024;
+/// On top of the time SQLite waits for a lock itself.
+const RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// Writer side of the log. Shared by every connection of a running proxy. One thread does all the
+/// writing, in the background, so a slow disk never delays a proxied response.
 #[derive(Debug)]
 pub struct Store {
     dir: PathBuf,
-    next_id: AtomicU64,
-    backend: Backend,
+    next_id: Arc<AtomicU64>,
+    backend: Arc<Backend>,
     blocked: Mutex<()>,
-    /// Last field, so it is dropped after the backend.
-    _lock: FolderLock,
+    queue: Sender<Job>,
+    closing: Arc<AtomicBool>,
+    writer: Mutex<Option<JoinHandle<usize>>>,
+    /// Last field: other writers wait until the database is closed.
+    _lock: Arc<FolderLock>,
 }
 
 #[derive(Debug)]
@@ -206,7 +268,7 @@ enum Backend {
         raw_dir: PathBuf,
         index: Mutex<File>,
     },
-    Db(Arc<Db>),
+    Db(Db),
 }
 
 impl Store {
@@ -223,7 +285,7 @@ impl Store {
         fs::create_dir_all(&dir)
             .with_context(|| format!("Failed to create log dir '{}'", dir.display()))?;
         // Before anything else: the format and the next id depend on what is in the folder.
-        let lock = FolderLock::take(&dir, wait)?;
+        let lock = Arc::new(FolderLock::take(&dir, wait)?);
         let raw_dir = dir.join(RAW_DIR);
         let index_path = dir.join(INDEX_FILE);
         // An imported folder can hold both formats: never reuse an id of the old one.
@@ -243,13 +305,31 @@ impl Store {
         } else {
             let db = Db::open(&dir.join(DB_FILE))?;
             max_id = max_id.max(db.max_id()?);
-            Backend::Db(Arc::new(db))
+            Backend::Db(db)
         };
+        let next_id = Arc::new(AtomicU64::new(max_id + 1));
+        let backend = Arc::new(backend);
+        let closing = Arc::new(AtomicBool::new(false));
+        let (queue, jobs) = channel();
+        let writer = Writer {
+            jobs,
+            runtime: tokio::runtime::Builder::new_current_thread().build()?,
+            backend: backend.clone(),
+            next_id: next_id.clone(),
+            closing: closing.clone(),
+            _lock: lock.clone(),
+        };
+        let writer = std::thread::Builder::new()
+            .name("log-writer".into())
+            .spawn(move || writer.run())?;
         Ok(Self {
             dir,
-            next_id: AtomicU64::new(max_id + 1),
+            next_id,
             backend,
             blocked: Mutex::new(()),
+            queue,
+            closing,
+            writer: Mutex::new(Some(writer)),
             _lock: lock,
         })
     }
@@ -260,7 +340,7 @@ impl Store {
 
     /// The format in use: `Sqlite` or `Files`.
     pub fn format(&self) -> LogFormat {
-        match &self.backend {
+        match &*self.backend {
             Backend::Files { .. } => LogFormat::Files,
             Backend::Db(_) => LogFormat::Sqlite,
         }
@@ -270,33 +350,43 @@ impl Store {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Store a finished exchange.
+    /// Store a finished exchange now.
     pub fn write(
         &self,
         entry: &IndexEntry,
         raw_req: Option<&[u8]>,
         raw_res: Option<&[u8]>,
     ) -> Result<()> {
-        match &self.backend {
-            // Raw files first, then the index line, so the index never points at missing files.
-            Backend::Files { raw_dir, index } => {
-                if let Some(data) = raw_req {
-                    fs::write(raw_path(raw_dir, entry.id, "req"), data)?;
-                }
-                if let Some(data) = raw_res {
-                    fs::write(raw_path(raw_dir, entry.id, "res"), data)?;
-                }
-                let mut line = serde_json::to_vec(entry)?;
-                line.push(b'\n');
-                let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
-                index.write_all(&line)?;
-            }
-            Backend::Db(db) => {
-                let id = db.write(entry, raw_req, raw_res)?;
-                self.next_id.fetch_max(id + 1, Ordering::Relaxed);
-            }
+        let record = Record::Exchange(Box::new(Finished {
+            entry: entry.clone(),
+            raw_req: raw_req.map(<[u8]>::to_vec),
+            raw_res: raw_res.map(<[u8]>::to_vec),
+        }));
+        match self.backend.write(&[record], &self.next_id).pop() {
+            Some(Outcome::Failed(err)) => Err(err),
+            Some(Outcome::Retry(code)) => bail!("The log can't be written now ({code:?})"),
+            _ => Ok(()),
         }
-        Ok(())
+    }
+
+    /// Store an exchange in the background. The future runs on the writer thread.
+    pub fn queue(&self, exchange: impl Future<Output = Finished> + Send + 'static) {
+        if self.queue.send(Job::Exchange(Box::pin(exchange))).is_err() {
+            error!("Failed to write an exchange: the log is closed");
+        }
+    }
+
+    /// Write everything queued so far, then stop writing. Fails when records are lost because the
+    /// log is still locked or the disk still full.
+    pub fn close(&self) -> Result<()> {
+        self.closing.store(true, Ordering::SeqCst);
+        let _ = self.queue.send(Job::Stop);
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match writer.map(JoinHandle::join) {
+            None | Some(Ok(0)) => Ok(()),
+            Some(Ok(lost)) => bail!("{lost} records could not be written to the log and are lost"),
+            Some(Err(_)) => bail!("The log writer crashed"),
+        }
     }
 
     /// Append one JSON line to `blocked.jsonl`: a request refused by `--enforce-scope`.
@@ -312,40 +402,185 @@ impl Store {
         Ok(())
     }
 
-    /// Start (or continue) the websocket message log of an exchange.
-    pub fn open_ws(&self, id: u64) -> Result<WsWriter> {
-        match &self.backend {
-            Backend::Files { raw_dir, .. } => {
-                let path = raw_path(raw_dir, id, "ws");
-                let file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .with_context(|| format!("Failed to open '{}'", path.display()))?;
-                Ok(WsWriter::File(Mutex::new(file)))
-            }
-            Backend::Db(db) => Ok(WsWriter::Db(db.clone(), id)),
+    /// Append a line, with its newline, to the websocket message log of an exchange, in the
+    /// background. An empty one starts the log: a file log has a `.ws` file for every websocket.
+    pub fn queue_ws(&self, id: u64, line: Vec<u8>) {
+        if self.queue.send(Job::Ws { id, line }).is_err() {
+            error!("Failed to write a websocket message: the log is closed");
         }
     }
 }
 
-/// Appends websocket messages of one exchange, one line each.
-#[derive(Debug)]
-pub enum WsWriter {
-    File(Mutex<File>),
-    Db(Arc<Db>, u64),
+impl Drop for Store {
+    fn drop(&mut self) {
+        // The last exchange to be written can hold the last reference. Then this is the writer
+        // thread, which can't wait for itself; it ends because nothing can be queued any more.
+        let writer = self.writer.get_mut().unwrap_or_else(|e| e.into_inner());
+        let me = std::thread::current().id();
+        if writer.as_ref().is_some_and(|w| w.thread().id() != me) {
+            if let Err(err) = self.close() {
+                error!("{err}");
+            }
+        }
+    }
 }
 
-impl WsWriter {
-    /// `line` includes its newline.
-    pub fn append(&self, line: &[u8]) -> Result<()> {
+impl Backend {
+    /// Store records and move `next_id` past the ids they got.
+    fn write(&self, records: &[Record], next_id: &AtomicU64) -> Vec<Outcome> {
         match self {
-            WsWriter::File(file) => {
-                let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
-                Ok(file.write_all(line)?)
+            Backend::Files { raw_dir, index } => records
+                .iter()
+                .map(|record| match write_files(raw_dir, index, record) {
+                    Ok(id) => Outcome::Stored(id),
+                    Err(err) => Outcome::Failed(err),
+                })
+                .collect(),
+            Backend::Db(db) => {
+                let outcomes = db.write(records);
+                for outcome in &outcomes {
+                    if let Outcome::Stored(id) = outcome {
+                        next_id.fetch_max(id + 1, Ordering::Relaxed);
+                    }
+                }
+                outcomes
             }
-            WsWriter::Db(db, id) => db.append_ws(*id, line),
         }
+    }
+}
+
+fn write_files(raw_dir: &Path, index: &Mutex<File>, record: &Record) -> Result<u64> {
+    match record {
+        // Raw files first, then the index line, so the index never points at missing files.
+        Record::Exchange(exchange) => {
+            let Finished {
+                entry,
+                raw_req,
+                raw_res,
+            } = &**exchange;
+            if let Some(data) = raw_req {
+                fs::write(raw_path(raw_dir, entry.id, "req"), data)?;
+            }
+            if let Some(data) = raw_res {
+                fs::write(raw_path(raw_dir, entry.id, "res"), data)?;
+            }
+            let mut line = serde_json::to_vec(entry)?;
+            line.push(b'\n');
+            let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
+            index.write_all(&line)?;
+            Ok(entry.id)
+        }
+        Record::Ws { id, line } => {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(raw_path(raw_dir, *id, "ws"))?
+                .write_all(line)?;
+            Ok(*id)
+        }
+    }
+}
+
+/// The writer thread.
+struct Writer {
+    jobs: Receiver<Job>,
+    runtime: Runtime,
+    backend: Arc<Backend>,
+    next_id: Arc<AtomicU64>,
+    closing: Arc<AtomicBool>,
+    /// Last field, as in [`Store`], which can be gone before the last batch is written.
+    _lock: Arc<FolderLock>,
+}
+
+impl Writer {
+    /// Work until the store is closed. Returns how many records were lost by giving up.
+    fn run(self) -> usize {
+        let mut open = true;
+        while open {
+            let mut next = self.jobs.recv().ok();
+            open = next.is_some();
+            let mut batch = vec![];
+            let mut bytes = 0;
+            while let Some(job) = next {
+                if matches!(job, Job::Stop) {
+                    open = false;
+                    break;
+                }
+                if let Some(record) = self.prepare(job) {
+                    bytes += record.size();
+                    batch.push(record);
+                }
+                if batch.len() >= BATCH_RECORDS || bytes >= BATCH_BYTES {
+                    break;
+                }
+                next = self.jobs.try_recv().ok();
+            }
+            let lost = self.write(batch);
+            if lost > 0 {
+                let rest = self.jobs.try_iter().filter(|j| !matches!(j, Job::Stop));
+                return lost + rest.count();
+            }
+        }
+        0
+    }
+
+    fn prepare(&self, job: Job) -> Option<Record> {
+        match job {
+            // Decoding a hostile body may crash. That must not end the log.
+            Job::Exchange(exchange) => {
+                match catch_unwind(AssertUnwindSafe(|| self.runtime.block_on(exchange))) {
+                    Ok(exchange) => Some(Record::Exchange(Box::new(exchange))),
+                    Err(_) => {
+                        error!("An exchange was not logged: preparing it crashed");
+                        None
+                    }
+                }
+            }
+            Job::Ws { id, line } => Some(Record::Ws { id, line }),
+            Job::Stop => None,
+        }
+    }
+
+    /// Store a batch. While the log is locked or the disk is full, keep trying; meanwhile new
+    /// records wait in the queue. Gives up only when the store is closing and a try that started
+    /// after that fails too. Returns how many records were lost that way.
+    fn write(&self, mut batch: Vec<Record>) -> usize {
+        let mut waited = false;
+        while !batch.is_empty() {
+            let last_try = self.closing.load(Ordering::SeqCst);
+            let outcomes = self.backend.write(&batch, &self.next_id);
+            let mut reason = None;
+            let mut again = vec![];
+            for (record, outcome) in batch.into_iter().zip(outcomes) {
+                match outcome {
+                    Outcome::Stored(_) => {}
+                    Outcome::Retry(code) => {
+                        reason = Some(code);
+                        again.push(record);
+                    }
+                    Outcome::Failed(err) => error!("Failed to write {}: {err:#}", record.name()),
+                }
+            }
+            batch = again;
+            match reason {
+                Some(code) if last_try => {
+                    error!("The log still can't be written ({code:?}): giving up");
+                    return batch.len();
+                }
+                Some(code) => {
+                    if !waited {
+                        error!(
+                            "The log can't be written now ({code:?}): trying again until it can"
+                        );
+                    }
+                    waited = true;
+                    std::thread::sleep(RETRY_PAUSE);
+                }
+                None if waited => info!("The log can be written again"),
+                None => {}
+            }
+        }
+        0
     }
 }
 
@@ -584,7 +819,8 @@ mod tests {
         assert_eq!(store.format(), LogFormat::Sqlite);
         write_three(&store);
         // websocket messages of an exchange that never finished: its id must not be reused
-        store.open_ws(7).unwrap().append(b"{}\n").unwrap();
+        store.queue_ws(7, b"{}\n".to_vec());
+        store.close().unwrap();
         drop(store);
 
         let store = Store::open(&dir).unwrap();
@@ -644,8 +880,8 @@ mod tests {
         write_three(&a);
         let b = Db::open(&dir.join(DB_FILE)).unwrap();
         for id in 1..=3 {
-            let raw = b"GET / HTTP/1.1\r\n\r\n";
-            assert_eq!(b.write(&entry(id), Some(raw), None).unwrap(), id + 3);
+            let outcome = b.write(&[Record::Exchange(Box::new(finished(id)))]);
+            assert!(matches!(outcome[..], [Outcome::Stored(new)] if new == id + 3));
         }
         assert_eq!(ids(&dir), vec![1, 2, 3, 4, 5, 6]);
         let _ = fs::remove_dir_all(&dir);
@@ -656,6 +892,106 @@ mod tests {
         let dir = temp_dir("empty-index");
         drop(Store::open_as(&dir, LogFormat::Files).unwrap());
         assert_eq!(Store::open(&dir).unwrap().format(), LogFormat::Files);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn finished(id: u64) -> Finished {
+        Finished {
+            entry: entry(id),
+            raw_req: Some(b"GET / HTTP/1.1\r\n\r\n".to_vec()),
+            raw_res: None,
+        }
+    }
+
+    /// Lock the database the way another process would, with a short wait to keep the test short.
+    fn lock_database(store: &Store) -> rusqlite::Connection {
+        if let Backend::Db(db) = &*store.backend {
+            db.lock().busy_timeout(Duration::from_millis(20)).unwrap();
+        }
+        let other = rusqlite::Connection::open(store.dir.join(DB_FILE)).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        other
+    }
+
+    #[test]
+    fn a_locked_database_delays_records_but_loses_none() {
+        let dir = temp_dir("locked");
+        let store = Store::open(&dir).unwrap();
+        let other = lock_database(&store);
+        let start = std::time::Instant::now();
+        for _ in 0..5 {
+            let id = store.alloc_id();
+            store.queue(async move { finished(id) });
+        }
+        store.queue_ws(3, b"{}\n".to_vec());
+        // whoever hands over a record never waits for the lock
+        assert!(start.elapsed() < Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(ids(&dir).is_empty());
+
+        other.execute_batch("COMMIT").unwrap();
+        store.close().unwrap();
+        assert_eq!(ids(&dir), vec![1, 2, 3, 4, 5]);
+        let ws = LogReader::open(&dir).unwrap().raw(3, Part::Ws).unwrap();
+        assert_eq!(ws.as_deref(), Some(&b"{}\n"[..]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_disk_delays_records_but_loses_none() {
+        let dir = temp_dir("full");
+        let store = Store::open(&dir).unwrap();
+        let limit = |pages: u32| {
+            let Backend::Db(db) = &*store.backend else {
+                unreachable!()
+            };
+            let set = format!("PRAGMA max_page_count={pages}");
+            db.lock().query_row(&set, [], |_| Ok(())).unwrap();
+        };
+        limit(1);
+        let mut big = finished(1);
+        big.raw_res = Some([b"HTTP/1.1 200 OK\r\n\r\n".to_vec(), noise(100_000)].concat());
+        store.queue(async move { big });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(ids(&dir).is_empty());
+        limit(1_000_000);
+        drop(store);
+        assert_eq!(ids(&dir), vec![1]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Bytes that don't compress.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut out = vec![];
+        let mut block = crate::db::hash(b"seed");
+        while out.len() < len {
+            out.extend_from_slice(&block);
+            block = crate::db::hash(&block);
+        }
+        out
+    }
+
+    #[test]
+    fn a_lock_that_outlasts_the_stop_is_reported() {
+        let dir = temp_dir("locked-stop");
+        let store = Store::open(&dir).unwrap();
+        let other = lock_database(&store);
+        store.queue(async { finished(1) });
+        store.queue(async { finished(2) });
+        let err = store.close().unwrap_err().to_string();
+        assert!(err.starts_with("2 records"), "{err}");
+        drop(other);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_crash_while_preparing_does_not_end_the_log() {
+        let dir = temp_dir("crash");
+        let store = Store::open(&dir).unwrap();
+        store.queue(async { panic!("expected by the test") });
+        store.queue(async { finished(2) });
+        store.close().unwrap();
+        assert_eq!(ids(&dir), vec![2]);
         let _ = fs::remove_dir_all(&dir);
     }
 

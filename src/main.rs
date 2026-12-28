@@ -21,6 +21,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use tokio::net::TcpListener;
 
@@ -274,11 +275,10 @@ enum CaCommand {
     Path,
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let cli = Cli::parse();
     let ret = match cli.command {
-        Command::Serve(args) => serve(args).await,
+        Command::Serve(args) => serve(args),
         Command::Log(args) => run_log(args),
         Command::Ca { command } => run_ca(command),
     };
@@ -288,7 +288,7 @@ async fn main() {
     }
 }
 
-async fn serve(args: ServeArgs) -> Result<()> {
+fn serve(args: ServeArgs) -> Result<()> {
     let config_dir = ensure_config_dir()?;
     setup_logger(&config_dir)?;
     install_crypto_provider();
@@ -312,11 +312,35 @@ async fn serve(args: ServeArgs) -> Result<()> {
         }
         _ => None,
     };
-    let enforcing = enforce_scope.is_some();
     let store = match &args.log_dir {
         Some(dir) => Some(Arc::new(Store::open_as(dir, args.log_format)?)),
         None => None,
     };
+    let runtime = tokio::runtime::Runtime::new()?;
+    let ret = runtime.block_on(run_server(
+        args,
+        ca,
+        SocketAddr::new(ip, port),
+        scope,
+        enforce_scope,
+        store.clone(),
+    ));
+    // Stopping the runtime drops the open connections, which hands their exchanges to the store.
+    // A DNS lookup can't be stopped; don't wait for it.
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    let closed = store.map_or(Ok(()), |store| store.close());
+    ret.and(closed)
+}
+
+async fn run_server(
+    args: ServeArgs,
+    ca: CertificateAuthority,
+    addr: SocketAddr,
+    scope: Scope,
+    enforce_scope: Option<Scope>,
+    store: Option<Arc<Store>>,
+) -> Result<()> {
+    let enforcing = enforce_scope.is_some();
     let log_format = store.as_ref().map(|v| v.format());
     if let Some(dir) = &args.log_dir {
         warn_not_imported(dir);
@@ -333,11 +357,10 @@ async fn serve(args: ServeArgs) -> Result<()> {
         .verify_upstream(args.verify_upstream)
         .agent_header(&args.agent_header)
         .build()?;
-    let listener = TcpListener::bind(SocketAddr::new(ip, port))
+    let listener = TcpListener::bind(addr)
         .await
-        .with_context(|| format!("Failed to listen on {ip}:{port}"))?;
+        .with_context(|| format!("Failed to listen on {addr}"))?;
     let stop_server = server.run(listener).await?;
-    let addr = format!("{ip}:{port}");
     info!("HTTP(S) proxy listening at {addr}");
     eprintln!("HTTP(S) proxy listening at {addr}");
     match &args.log_dir {
