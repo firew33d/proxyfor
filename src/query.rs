@@ -3,6 +3,7 @@
 
 use crate::{
     db::{DbReader, Prefilter, DB_FILE},
+    regex_filter::RegexFilter,
     scope::host_matches,
     store::{IndexEntry, LogReader, Part},
 };
@@ -347,7 +348,7 @@ impl LogDir {
         let mut stopped = false;
         let filter = filter.compile()?;
         let log = self.open()?;
-        let mut bodies = BodyMatches::default();
+        let mut bodies = BodyMatches::new(&matcher);
         log.for_each(&filter.prefilter(), true, &mut |e| {
             if !filter.matches(&e) {
                 return Ok(true);
@@ -775,10 +776,27 @@ impl LogDir {
 
 /// Which bodies of a SQLite log can match a search. One body can belong to thousands of exchanges;
 /// this way it is unpacked and searched once when it doesn't match.
-#[derive(Default)]
-struct BodyMatches(HashMap<i64, bool>);
+enum BodyMatches {
+    /// Body id -> does it match on its own?
+    Plain(HashMap<i64, bool>),
+    Regex(Box<RegexFilter>),
+    /// No shortcut: search every message in full.
+    Off,
+}
 
 impl BodyMatches {
+    fn new(matcher: &TextMatcher) -> Self {
+        match matcher {
+            // The head ends with a newline, so text without one is either in the head or in the
+            // body. A regex can match across the two.
+            TextMatcher::Plain { needle, .. } if needle.contains('\n') => Self::Off,
+            TextMatcher::Plain { .. } => Self::Plain(HashMap::new()),
+            TextMatcher::Regex(re) => {
+                RegexFilter::new(re.as_str()).map_or(Self::Off, |f| Self::Regex(Box::new(f)))
+            }
+        }
+    }
+
     /// The full text to search, or `None` when it certainly has no match.
     fn candidate(
         &mut self,
@@ -787,28 +805,30 @@ impl BodyMatches {
         part: Part,
         matcher: &TextMatcher,
     ) -> Result<Option<Vec<u8>>> {
-        // The head ends with a newline, so text without one is either in the head or in the body.
-        // A regex can match across the two: search it on the whole message.
-        let split = matches!(matcher, TextMatcher::Plain { needle, .. } if !needle.contains('\n'));
-        if !split || part == Part::Ws {
+        if part == Part::Ws || matches!(self, Self::Off) {
             return db.raw(id, part);
         }
         let Some((head, body_id)) = db.head(id, part)? else {
             return Ok(None);
         };
+        let known = match self {
+            Self::Regex(filter) => return filter.candidate(db, head, body_id),
+            Self::Plain(known) => known,
+            Self::Off => unreachable!(),
+        };
         let in_head = matcher.find(&String::from_utf8_lossy(&head)).is_some();
         let Some(body_id) = body_id else {
             return Ok(in_head.then_some(head));
         };
-        if !in_head && self.0.get(&body_id) == Some(&false) {
+        if !in_head && known.get(&body_id) == Some(&false) {
             return Ok(None);
         }
         let body = db.body(body_id)?;
-        let in_body = match self.0.get(&body_id) {
-            Some(known) => *known,
+        let in_body = match known.get(&body_id) {
+            Some(found) => *found,
             None => {
                 let found = matcher.find(&String::from_utf8_lossy(&body)).is_some();
-                self.0.insert(body_id, found);
+                known.insert(body_id, found);
                 found
             }
         };

@@ -29,6 +29,7 @@ moka = { version = "0.12.5", features = ["future"] }
 pin-project-lite = "0.2.13"
 rand = "0.8.5"
 rcgen = { version = "0.13.0", default-features = false, features = ["x509-parser", "pem", "ring"] }
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "hybrid"] }
 rsa = "0.9.6"
 rustls-pemfile = "2.0.0"
 serde = { version = "1.0.197", features = ["derive"] }

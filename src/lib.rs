@@ -10,4 +10,5 @@ pub mod scope;
 pub mod server;
 pub mod store;
 
+mod regex_filter;
 mod rewind;

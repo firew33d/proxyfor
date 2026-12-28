@@ -1531,6 +1531,7 @@ dependencies = [
  "pretty_assertions",
  "rand",
  "rcgen",
+ "regex-automata 0.4.9",
  "reqwest",
  "ring",
  "rsa",
