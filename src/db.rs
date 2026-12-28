@@ -593,7 +593,8 @@ impl DbReader {
         self.conn
             .execute("VACUUM INTO ?1", [name])
             .with_context(|| format!("Failed to write '{}'", to.display()))?;
-        std::fs::File::open(to)?.sync_all()?;
+        // Windows can only sync a file that is open for writing.
+        std::fs::File::options().write(true).open(to)?.sync_all()?;
         let copy = Self::open(to)?;
         let check: String = copy
             .conn
