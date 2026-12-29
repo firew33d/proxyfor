@@ -4,10 +4,12 @@ extern crate log;
 use proxyfor::{
     capture::CaptureLimits,
     cert::{init_ca, CertificateAuthority},
+    db::DB_FILE,
+    import::import,
     query::{Filter, LogDir, SearchOptions},
     scope::Scope,
     server::{ServerBuilder, DEFAULT_AGENT_HEADER},
-    store::Store,
+    store::{not_imported, LogFormat, Part, Store, BLOCKED_FILE},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -19,12 +21,14 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use tokio::net::TcpListener;
 
 const CA_CERT_FILENAME: &str = "proxyfor-ca-cert.cer";
 const PRIVATE_KEY_FILENAME: &str = "proxyfor-key.pem";
 const LOG_DIR_ENV: &str = "PROXYFOR_LOG_DIR";
+const LOG_FORMAT_ENV: &str = "PROXYFOR_LOG_FORMAT";
 const HOME_ENV: &str = "PROXYFOR_HOME";
 
 #[derive(Parser, Debug)]
@@ -36,7 +40,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Run the proxy and log traffic to files
+    /// Run the proxy and log traffic to a folder
     Serve(ServeArgs),
     /// Query the traffic log (works without a running proxy)
     Log(LogArgs),
@@ -57,9 +61,12 @@ struct ServeArgs {
         default_value = "127.0.0.1:8080"
     )]
     listen: String,
-    /// Folder to log traffic to (index.jsonl + raw/). Without it nothing is logged
+    /// Folder to log traffic to. Without it nothing is logged
     #[arg(short = 'd', long, value_name = "DIR", env = LOG_DIR_ENV)]
     log_dir: Option<PathBuf>,
+    /// How to write the log
+    #[arg(long, value_enum, value_name = "FORMAT", env = LOG_FORMAT_ENV, default_value_t)]
+    log_format: LogFormat,
     /// Only log hosts matching this scope file (one pattern per line: host, *.host, !host)
     #[arg(short = 's', long, value_name = "FILE")]
     scope_file: Option<PathBuf>,
@@ -208,6 +215,35 @@ enum LogCommand {
         #[arg(long, value_name = "URL")]
         proxy: Option<String>,
     },
+    /// Print the exact stored bytes of one part, for pipes
+    Raw {
+        id: u64,
+        #[arg(long, value_enum)]
+        part: Part,
+        /// Leave out the request/status line and headers
+        #[arg(long)]
+        body: bool,
+    },
+    /// Write exchanges as 000142.req, .res and .ws files, e.g. as evidence
+    Export {
+        #[arg(required = true, value_name = "ID")]
+        ids: Vec<u64>,
+        /// Folder to write to
+        #[arg(short = 'o', long, value_name = "DIR")]
+        output: PathBuf,
+    },
+    /// Copy a file log (index.jsonl + raw/) into a SQLite log and check every exchange
+    Import {
+        /// Folder with the file log. It is not changed
+        #[arg(long, value_name = "DIR")]
+        from: PathBuf,
+    },
+    /// Copy a SQLite log to one file, also while the proxy is running
+    Backup {
+        /// File to create
+        #[arg(short = 'o', long, value_name = "FILE")]
+        output: PathBuf,
+    },
     /// Hosts seen, busiest first
     Hosts {
         #[command(flatten)]
@@ -239,11 +275,10 @@ enum CaCommand {
     Path,
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let cli = Cli::parse();
     let ret = match cli.command {
-        Command::Serve(args) => serve(args).await,
+        Command::Serve(args) => serve(args),
         Command::Log(args) => run_log(args),
         Command::Ca { command } => run_ca(command),
     };
@@ -253,7 +288,7 @@ async fn main() {
     }
 }
 
-async fn serve(args: ServeArgs) -> Result<()> {
+fn serve(args: ServeArgs) -> Result<()> {
     let config_dir = ensure_config_dir()?;
     setup_logger(&config_dir)?;
     install_crypto_provider();
@@ -277,11 +312,39 @@ async fn serve(args: ServeArgs) -> Result<()> {
         }
         _ => None,
     };
-    let enforcing = enforce_scope.is_some();
     let store = match &args.log_dir {
-        Some(dir) => Some(Arc::new(Store::open(dir)?)),
+        Some(dir) => Some(Arc::new(Store::open_as(dir, args.log_format)?)),
         None => None,
     };
+    let runtime = tokio::runtime::Runtime::new()?;
+    let ret = runtime.block_on(run_server(
+        args,
+        ca,
+        SocketAddr::new(ip, port),
+        scope,
+        enforce_scope,
+        store.clone(),
+    ));
+    // Stopping the runtime drops the open connections, which hands their exchanges to the store.
+    // A DNS lookup can't be stopped; don't wait for it.
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    let closed = store.map_or(Ok(()), |store| store.close());
+    ret.and(closed)
+}
+
+async fn run_server(
+    args: ServeArgs,
+    ca: CertificateAuthority,
+    addr: SocketAddr,
+    scope: Scope,
+    enforce_scope: Option<Scope>,
+    store: Option<Arc<Store>>,
+) -> Result<()> {
+    let enforcing = enforce_scope.is_some();
+    let log_format = store.as_ref().map(|v| v.format());
+    if let Some(dir) = &args.log_dir {
+        warn_not_imported(dir);
+    }
     let server = ServerBuilder::new(ca)
         .reverse_proxy_url(args.reverse_proxy_url.map(sanitize_reverse_proxy_url))
         .store(store)
@@ -294,14 +357,16 @@ async fn serve(args: ServeArgs) -> Result<()> {
         .verify_upstream(args.verify_upstream)
         .agent_header(&args.agent_header)
         .build()?;
-    let listener = TcpListener::bind(SocketAddr::new(ip, port))
+    let listener = TcpListener::bind(addr)
         .await
-        .with_context(|| format!("Failed to listen on {ip}:{port}"))?;
+        .with_context(|| format!("Failed to listen on {addr}"))?;
     let stop_server = server.run(listener).await?;
-    let addr = format!("{ip}:{port}");
     info!("HTTP(S) proxy listening at {addr}");
     eprintln!("HTTP(S) proxy listening at {addr}");
     match &args.log_dir {
+        Some(dir) if log_format == Some(LogFormat::Sqlite) => {
+            eprintln!("Logging traffic to {}", dir.join(DB_FILE).display())
+        }
         Some(dir) => eprintln!("Logging traffic to {}", dir.display()),
         None => eprintln!("No --log-dir: traffic is forwarded but not logged"),
     }
@@ -315,6 +380,9 @@ async fn serve(args: ServeArgs) -> Result<()> {
 
 fn run_log(args: LogArgs) -> Result<()> {
     let dir = LogDir::new(&args.dir);
+    if !matches!(args.command, LogCommand::Import { .. }) {
+        warn_not_imported(&args.dir);
+    }
     let out = match args.command {
         LogCommand::List {
             filter,
@@ -341,7 +409,11 @@ fn run_log(args: LogArgs) -> Result<()> {
                 context,
                 text,
             };
-            dir.search(&pattern, &opts, &filter.into())?
+            let (out, stopped) = dir.search_newest(&pattern, &opts, &filter.into())?;
+            if stopped {
+                eprintln!("note: stopped at the newest {limit} matches, older exchanges were not searched (-n N for more)");
+            }
+            out
         }
         LogCommand::Show {
             id,
@@ -351,13 +423,99 @@ fn run_log(args: LogArgs) -> Result<()> {
             md,
         } => dir.show(id, &part, if full { 0 } else { max_body }, md)?,
         LogCommand::Curl { id, proxy } => dir.curl(id, proxy.as_deref())?,
+        LogCommand::Raw { id, part, body } => {
+            let data = dir.raw(id, part, body)?;
+            print_notes(dir.gaps(&[id], &[part])?);
+            return print(&data);
+        }
+        LogCommand::Export { ids, output } => {
+            let paths = dir.export(&ids, &output)?;
+            print_notes(dir.gaps(&ids, &Part::ALL)?);
+            paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        LogCommand::Import { from } => run_import(&from, &args.dir)?,
+        LogCommand::Backup { output } => {
+            dir.backup(&output)?;
+            format!("Saved a checked copy to {}", output.display())
+        }
         LogCommand::Hosts { filter, text } => dir.hosts(&filter.into(), text)?,
         LogCommand::Endpoints { filter, text } => dir.endpoints(&filter.into(), text)?,
     };
     if !out.is_empty() {
-        println!("{out}");
+        print(format!("{out}\n").as_bytes())?;
     }
     Ok(())
+}
+
+/// Write to stdout. A reader that has seen enough (`| head`, `| grep -q`) is not an error.
+fn print(data: &[u8]) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(data).and_then(|()| out.flush()) {
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        ret => Ok(ret?),
+    }
+}
+
+fn print_notes(notes: Vec<String>) {
+    for note in notes {
+        eprintln!("note: {note}");
+    }
+}
+
+fn warn_not_imported(dir: &Path) {
+    if let Some(id) = not_imported(dir) {
+        let dir = shell_words::quote(&dir.display().to_string()).to_string();
+        eprintln!(
+            "warning: the file log in {dir} has exchanges that {DB_FILE} lacks (newest: id {id}). They are \
+             not shown. Stop the proxy, then: proxyfor log -d {dir} import --from {dir}"
+        );
+    }
+}
+
+fn run_import(from: &Path, to: &Path) -> Result<String> {
+    let r = import(from, to, &mut |line| eprintln!("{line}"))?;
+    let gb = |bytes: u64| format!("{:.2} GB", bytes as f64 / 1e9);
+    let mut out = format!(
+        "{} exchanges ({} new) and {} raw files match, byte for byte.\n{} in files is {} in {}.",
+        r.exchanges,
+        r.exchanges_added,
+        r.files,
+        gb(r.file_bytes),
+        gb(r.database_bytes),
+        r.database.display()
+    );
+    if r.without_entry > 0 {
+        out.push_str(&format!(
+            "\n{} ids have raw files but no index line. Kept: `log raw` and `log export` find them.",
+            r.without_entry
+        ));
+    }
+    if r.bad_lines > 0 {
+        out.push_str(&format!(
+            "\n{} index lines can't be read and were not imported.",
+            r.bad_lines
+        ));
+    }
+    if !r.ignored_files.is_empty() {
+        out.push_str(&format!(
+            "\n{} files in raw/ are not part of the log and were not imported: {}",
+            r.ignored_files.len(),
+            r.ignored_files[..r.ignored_files.len().min(5)].join(", ")
+        ));
+    }
+    if r.blocked_differs {
+        out.push_str(&format!(
+            "\nThe target has its own {BLOCKED_FILE}, which was left as it is."
+        ));
+    }
+    out.push_str(
+        "\nThe file log is unchanged. If an older proxy still writes to it, stop that proxy, then import again.",
+    );
+    Ok(out)
 }
 
 fn run_ca(command: CaCommand) -> Result<()> {
@@ -378,7 +536,7 @@ fn run_ca(command: CaCommand) -> Result<()> {
             match output {
                 Some(path) => fs::write(&path, data)
                     .with_context(|| format!("Failed to write '{}'", path.display()))?,
-                None => std::io::stdout().write_all(&data)?,
+                None => print(&data)?,
             }
         }
     }

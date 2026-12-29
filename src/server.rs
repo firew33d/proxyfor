@@ -1,6 +1,7 @@
 use crate::{
     capture::{
         header_pairs, split_url, version_str, CaptureHandle, CaptureLimits, Exchange, ExchangeMeta,
+        Waiting,
     },
     cert::CertificateAuthority,
     rewind::Rewind,
@@ -35,11 +36,10 @@ use hyper_util::{
 use pin_project_lite::pin_project;
 use serde_json::json;
 use std::{
-    fs::File,
-    io::Write,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::{
@@ -55,6 +55,7 @@ pub const CERT_PREFIX: &str = "http://proxyfor.local/";
 pub const DEFAULT_AGENT_HEADER: &str = "x-cleave-agent";
 const CERT_INDEX: &str = include_str!("../assets/install-certificate.html");
 const MAX_AGENT_LEN: usize = 64;
+const DEFAULT_LOG_WAIT: Duration = Duration::from_secs(30);
 
 type Request = hyper::Request<Incoming>;
 type Response = hyper::Response<BoxBody<Bytes, anyhow::Error>>;
@@ -70,6 +71,7 @@ pub struct ServerBuilder {
     limits: CaptureLimits,
     verify_upstream: bool,
     agent_header: String,
+    log_wait: Duration,
 }
 
 impl ServerBuilder {
@@ -83,6 +85,7 @@ impl ServerBuilder {
             limits: CaptureLimits::default(),
             verify_upstream: false,
             agent_header: DEFAULT_AGENT_HEADER.into(),
+            log_wait: DEFAULT_LOG_WAIT,
         }
     }
 
@@ -124,6 +127,13 @@ impl ServerBuilder {
         self
     }
 
+    /// How long a request is held back while the log can't be written and too much waits already.
+    /// Then it is answered with 503.
+    pub fn log_wait(mut self, wait: Duration) -> Self {
+        self.log_wait = wait;
+        self
+    }
+
     pub fn build(self) -> Result<Arc<Server>> {
         let agent_header = HeaderName::from_bytes(self.agent_header.as_bytes())
             .map_err(|_| anyhow!("Invalid agent header name '{}'", self.agent_header))?;
@@ -145,6 +155,7 @@ impl ServerBuilder {
             enforce_scope: self.enforce_scope,
             limits: self.limits,
             agent_header,
+            log_wait: self.log_wait,
             client,
             ws_connector,
         }))
@@ -159,6 +170,7 @@ pub struct Server {
     enforce_scope: Option<Scope>,
     limits: CaptureLimits,
     agent_header: HeaderName,
+    log_wait: Duration,
     /// One pooled client for every upstream request.
     client: UpstreamClient,
     /// TLS connector for upstream websockets (`None` = tungstenite's default, verifying).
@@ -252,6 +264,21 @@ impl Server {
         }
 
         let exchange = self.start_exchange(&uri, &method, &req, agent.clone());
+        if let Some(exchange) = &exchange {
+            let waiting = Waiting::new(Some(exchange.clone()));
+            let room = tokio::time::timeout(self.log_wait, exchange.store().room()).await;
+            waiting.done();
+            if room.is_err() {
+                // Not sent: a request that can't be logged would be missing as evidence.
+                let error = "the log can't be written (disk full or database locked?), so this \
+                             request was not sent; see proxyfor.log";
+                return Ok(self.failed(
+                    Some(exchange.clone()),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    error,
+                ));
+            }
+        }
 
         if hyper_tungstenite::is_upgrade_request(&req) {
             let uri: Uri = match uri.parse() {
@@ -276,7 +303,10 @@ impl Server {
             Err(err) => return Ok(self.upstream_error(exchange, err)),
         };
 
-        match self.client.request(proxy_req).await {
+        let waiting = Waiting::new(exchange.clone());
+        let ret = self.client.request(proxy_req).await;
+        waiting.done();
+        match ret {
             Ok(proxy_res) => Ok(self.process_proxy_res(proxy_res, exchange)),
             Err(err) => {
                 let err = match std::error::Error::source(&err) {
@@ -442,7 +472,7 @@ impl Server {
                 let server = self.clone();
                 let ws_log = exchange
                     .as_ref()
-                    .and_then(|ex| WsLog::open(ex, self.limits.max_body));
+                    .map(|ex| WsLog::new(ex, self.limits.max_body));
                 tokio::spawn(async move {
                     let result = match websocket.await {
                         Ok(ws) => server.handle_websocket(ws, req, ws_log.clone()).await,
@@ -651,13 +681,22 @@ impl Server {
         exchange: Option<Arc<Exchange>>,
         error: impl std::fmt::Display,
     ) -> Response {
-        let error = error.to_string();
         warn!("Upstream error: {error}");
+        self.failed(exchange, StatusCode::BAD_GATEWAY, error)
+    }
+
+    fn failed(
+        &self,
+        exchange: Option<Arc<Exchange>>,
+        status: StatusCode,
+        error: impl std::fmt::Display,
+    ) -> Response {
+        let error = error.to_string();
         if let Some(exchange) = exchange {
             exchange.add_error(&error);
             exchange.finish();
         }
-        text_response(StatusCode::BAD_GATEWAY, format!("proxyfor: {error}"))
+        text_response(status, format!("proxyfor: {error}"))
     }
 }
 
@@ -790,32 +829,27 @@ fn text_response(status: StatusCode, body: impl Into<String>) -> Response {
     res
 }
 
-/// Appends websocket messages of one exchange to `raw/<id>.ws`, one JSON object per line.
+/// Logs the websocket messages of one exchange, one JSON object per line.
 #[derive(Clone)]
 struct WsLog {
-    file: Arc<Mutex<File>>,
+    store: Arc<Store>,
+    id: u64,
     max: usize,
 }
 
 impl WsLog {
-    fn open(exchange: &Arc<Exchange>, max: usize) -> Option<Self> {
-        match exchange.store().open_ws(exchange.id) {
-            Ok(file) => Some(Self {
-                file: Arc::new(Mutex::new(file)),
-                max,
-            }),
-            Err(err) => {
-                error!("{err}");
-                None
-            }
+    fn new(exchange: &Exchange, max: usize) -> Self {
+        exchange.store().queue_ws(exchange.id, vec![]);
+        Self {
+            store: exchange.store().clone(),
+            id: exchange.id,
+            max,
         }
     }
 
     fn write(&self, value: serde_json::Value) {
-        let mut line = value.to_string();
-        line.push('\n');
-        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = file.write_all(line.as_bytes());
+        self.store
+            .queue_ws(self.id, format!("{value}\n").into_bytes());
     }
 
     fn message(&self, message: &tungstenite::Message, server_to_client: bool) {

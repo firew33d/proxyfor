@@ -25,10 +25,12 @@ hyper = { version = "1.0", features = ["full"] }
 hyper-rustls = { version = "0.27.3", default-features = false, features = ["webpki-roots", "webpki-tokio", "ring", "http1", "http2", "tls12"] }
 hyper-util = { version = "0.1", features = ["server-auto", "client-legacy"] }
 hyper-tungstenite = "0.17.0"
+memchr = "2"
 moka = { version = "0.12.5", features = ["future"] }
 pin-project-lite = "0.2.13"
 rand = "0.8.5"
 rcgen = { version = "0.13.0", default-features = false, features = ["x509-parser", "pem", "ring"] }
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "hybrid"] }
 rsa = "0.9.6"
 rustls-pemfile = "2.0.0"
 serde = { version = "1.0.197", features = ["derive"] }
@@ -43,6 +45,9 @@ url = "2.5.0"
 log = "0.4.22"
 simplelog = "0.12.2"
 shell-words = "1.1.0"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+zstd = "0.13"
+ring = "0.17"
 
 
 
@@ -56,4 +61,4 @@ reqwest = { version = "0.12.2", features = ["rustls-tls", "stream"], default-fea
 [profile.release]
 lto = true
 strip = true
-opt-level = "z"
+opt-level = 3

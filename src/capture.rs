@@ -1,7 +1,7 @@
 //! Per-exchange capture: buffers bodies (capped) while they stream through, then writes the
 //! finished exchange to the [`Store`] once the response body ends or is dropped.
 
-use crate::store::{IndexEntry, Store};
+use crate::store::{Finished, IndexEntry, Store};
 
 use async_compression::tokio::bufread::{BrotliDecoder, DeflateDecoder, GzipDecoder, ZstdDecoder};
 use http::{HeaderMap, StatusCode, Version};
@@ -137,40 +137,27 @@ impl Exchange {
         });
     }
 
-    /// Write the exchange to disk (once). Runs the file IO off the async runtime.
+    /// Hand the exchange to the log writer (once).
     pub fn finish(self: &Arc<Self>) {
-        if self.finished.swap(true, Ordering::SeqCst) {
-            return;
+        if !self.finished.swap(true, Ordering::SeqCst) {
+            // The writer can be behind; the exchange ended now.
+            let end = OffsetDateTime::now_utc();
+            let this = self.clone();
+            let bodies =
+                lock(&self.req_body).data.capacity() + lock(&self.res_body).data.capacity();
+            self.store
+                .queue(async move { this.build(end).await }, bodies);
         }
-        // Bodies can be dropped after the runtime is gone (shutdown); nothing to write to then.
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let this = self.clone();
-        runtime.spawn(async move {
-            let (entry, raw_req, raw_res) = this.build().await;
-            let store = this.store.clone();
-            let ret = tokio::task::spawn_blocking(move || {
-                store.write(&entry, Some(&raw_req), raw_res.as_deref())
-            })
-            .await;
-            match ret {
-                Ok(Err(err)) => error!("Failed to write exchange {}: {err}", this.id),
-                Err(err) => error!("Failed to write exchange {}: {err}", this.id),
-                Ok(Ok(())) => {}
-            }
-        });
     }
 
-    async fn build(&self) -> (IndexEntry, Vec<u8>, Option<Vec<u8>>) {
-        let end = OffsetDateTime::now_utc();
+    async fn build(&self, end: OffsetDateTime) -> Finished {
         let (req_data, req_total, req_truncated) = {
-            let body = lock(&self.req_body);
-            (body.data.clone(), body.total, body.truncated)
+            let mut body = lock(&self.req_body);
+            (std::mem::take(&mut body.data), body.total, body.truncated)
         };
         let (res_data, res_total, res_truncated) = {
-            let body = lock(&self.res_body);
-            (body.data.clone(), body.total, body.truncated)
+            let mut body = lock(&self.res_body);
+            (std::mem::take(&mut body.data), body.total, body.truncated)
         };
         let meta = std::mem::take(&mut *lock(&self.meta));
 
@@ -204,7 +191,35 @@ impl Exchange {
             ws: meta.ws,
             error: meta.error.clone(),
         };
-        (entry, raw_req, raw_res)
+        Finished {
+            entry,
+            raw_req: Some(raw_req),
+            raw_res,
+        }
+    }
+}
+
+/// Logs an exchange that ends while it still waits for the upstream: the client left or the proxy
+/// stopped. Without this it would leave no trace, although the request may have been sent.
+pub struct Waiting(Option<Arc<Exchange>>);
+
+impl Waiting {
+    pub fn new(exchange: Option<Arc<Exchange>>) -> Self {
+        Self(exchange)
+    }
+
+    /// The upstream answered or failed.
+    pub fn done(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if let Some(exchange) = &self.0 {
+            exchange.add_error("No response: the client left or the proxy stopped first");
+            exchange.finish();
+        }
     }
 }
 
@@ -383,7 +398,8 @@ async fn decode_body(encoding: &str, data: Vec<u8>, cap: usize) -> (Vec<u8>, boo
         _ => return (data, false),
     };
     let mut out = Vec::new();
-    let mut buf = [0u8; 16 * 1024];
+    // On the heap: in the future itself, it would take 16 kB for every exchange that waits.
+    let mut buf = vec![0u8; 16 * 1024];
     loop {
         match decoder.read(&mut buf).await {
             Ok(0) | Err(_) => break,
@@ -417,6 +433,27 @@ mod tests {
         assert!(c.data.is_empty());
         assert_eq!(c.total, 6);
         assert!(!c.truncated);
+    }
+
+    #[test]
+    fn duration_leaves_out_the_wait_for_the_log() {
+        let dir = std::env::temp_dir().join(format!("proxyfor-duration-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(Store::open(&dir).unwrap());
+        let other = rusqlite::Connection::open(dir.join(crate::db::DB_FILE)).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // The first one keeps the writer busy, the second one waits in the queue
+        for _ in 0..2 {
+            let meta = ExchangeMeta::default();
+            Exchange::new(store.clone(), CaptureLimits::default(), meta).finish();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        other.execute_batch("COMMIT").unwrap();
+        store.close().unwrap();
+        let entries = crate::store::read_index(&dir).unwrap();
+        let ms: Vec<_> = entries.iter().filter_map(|e| e.ms).collect();
+        assert!(ms.len() == 2 && ms.iter().all(|ms| *ms < 200), "{ms:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

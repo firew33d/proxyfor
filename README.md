@@ -1,7 +1,7 @@
 # proxyfor (headless fork)
 
-A small headless HTTP(S)/WS(S) proxy that logs traffic to plain files, plus a CLI to query those
-logs. Built for AI security agents (e.g. [Cleave](https://github.com/firew33d/Cleave)) that need
+A small headless HTTP(S)/WS(S) proxy that logs traffic to a compact SQLite file, plus a CLI to query
+that log. Built for AI security agents (e.g. [Cleave](https://github.com/firew33d/Cleave)) that need
 Burp-style proxy history without running Burp.
 
 Forked from [sigoden/proxyfor](https://github.com/sigoden/proxyfor). The TUI and WebUI are gone;
@@ -9,8 +9,8 @@ the HTTPS interception core and the CA are kept.
 
 - One small native binary. In testing it used about 4 MB of RAM idle and about 17 MB after
   200 HTTPS requests.
-- Logs to an `index.jsonl` file plus raw `.req`/`.res` files: readable, grep-able, easy to copy
-  as evidence.
+- Logs to one SQLite file. Every distinct body is stored once, compressed: a real 28 GB log of
+  360,000 exchanges takes 0.7 GB. `log export` writes raw `.req`/`.res` files to use as evidence.
 - IDs survive restarts, and queries work while the proxy is stopped.
 - Scope file: only in-scope hosts are logged. With `--enforce-scope`, out-of-scope hosts are
   also refused (403), so an agent can't reach them through the proxy.
@@ -41,6 +41,7 @@ proxyfor serve -l 127.0.0.1:8080 -d ./proxy -s scope.txt
 | Flag | Meaning |
 |---|---|
 | `-d, --log-dir DIR` | Where to log (`$PROXYFOR_LOG_DIR`). Without it nothing is logged. |
+| `--log-format FORMAT` | `auto` (default), `sqlite` or `files` (`$PROXYFOR_LOG_FORMAT`). See [Log formats](#log-formats). |
 | `-s, --scope-file FILE` | Only log matching hosts (see below). `--log-all` overrides. |
 | `--enforce-scope` | Refuse hosts outside the scope file with a 403. Needs `-s`. |
 | `--max-body BYTES` | Max stored bytes per body. Default 2 MiB. Clients always get the full body. |
@@ -65,7 +66,7 @@ With `--enforce-scope`, a request to a host outside the scope file never leaves 
 - An HTTPS (or other) `CONNECT` tunnel is refused with `403` before any upstream connection, so
   the client sees a failed tunnel.
 - Each refusal is appended to `<log-dir>/blocked.jsonl` (`ts`, `agent`, `method`, `host`, `url`).
-  It is kept apart from `index.jsonl`, so `log` queries only show real traffic.
+  It is kept apart from the traffic log, so `log` queries only show real traffic.
 
 Hosts are matched by name, exactly as written in the request. An IP address is only allowed if it is
 listed. Enforcement covers only traffic sent through the proxy. Clients that ignore
@@ -98,8 +99,9 @@ Devices can also get the certificate by browsing to <http://proxyfor.local> thro
 
 ## Query the log
 
-Every `log` command reads `-d DIR` (`$PROXYFOR_LOG_DIR`, default `./proxy`) and prints JSON lines.
-Pass `--text` for short rows.
+Every `log` command reads `-d DIR` (`$PROXYFOR_LOG_DIR`, default `./proxy`). `list`, `search`, `hosts`
+and `endpoints` print JSON lines, or short rows with `--text`. `list` shows the newest 50 exchanges and
+`search` the newest 20 matches; `-n` changes that. Notes and warnings go to stderr.
 
 ```sh
 proxyfor log list --host '*.acme.com' --status 4xx --since 10m      # recent matching exchanges
@@ -108,6 +110,8 @@ proxyfor log search 'api_key' --in res                              # search raw
 proxyfor log search -E 'role"?\s*:\s*"admin' --host api.acme.com
 proxyfor log show 123 --md                                          # one exchange in full
 proxyfor log curl 123 --proxy http://127.0.0.1:8080                 # replay as curl
+proxyfor log raw 123 --part res --body | jq .                       # exact stored bytes, for pipes
+proxyfor log export 123 124 -o evidence/                            # 000123.req, 000123.res, ...
 proxyfor log hosts --text                                           # hosts seen
 proxyfor log endpoints --host api.acme.com --text                   # method + path + params
 ```
@@ -127,16 +131,68 @@ Filters for `list`, `search`, `hosts` and `endpoints`:
 | `--param` | `--param redirect_uri` (query-string parameter present) |
 | `--errors` | only exchanges that failed |
 
-## Log layout
+## Log formats
+
+A new log folder uses SQLite. A folder that already holds a file log keeps the file format, so
+nothing changes for it until you import it. All `log` commands work on both.
+
+One proxy (or import) writes to a folder at a time. A second one waits a few seconds, in case the
+first is just stopping, and then refuses to start.
+
+**SQLite**, one database plus its temporary `-wal` and `-shm` files while in use:
+
+```text
+proxy/traffic.db
+  exchange   one row per exchange (id, ts, ms, agent, method, url, host, path, status, req_mime,
+             res_mime, req_size, res_size, *_truncated, res_skipped, ws, error)
+  raw        request and response heads (start line, headers), and the ids of their bodies
+  body       distinct bodies, zstd-compressed, with their SHA-256
+  ws         websocket messages, one JSON object per row
+```
+
+**Files** (`--log-format files`), readable with any tool, but every body is stored in full:
 
 ```text
 proxy/
-  index.jsonl      one JSON object per exchange (id, ts, ms, agent, method, url, host, path,
-                   status, req_mime, res_mime, req_size, res_size, *_truncated, res_skipped, ws, error)
+  index.jsonl      one JSON object per exchange, with the same fields as above
   raw/000123.req   raw request: request line, headers, body
   raw/000123.res   raw response: status line, headers, decoded body
   raw/000123.ws    websocket messages, one JSON object per line
 ```
+
+To convert a file log, stop its proxy, import, and start the proxy again:
+
+```sh
+proxyfor log -d ./proxy import --from ./proxy     # or another folder after -d
+```
+
+The import compares every exchange and raw file with the copy, and only a complete match gets the
+name `traffic.db`. The old files are never changed. Delete them yourself when nothing links to them
+any more. An import can be repeated: it adds what is missing, or changes nothing if anything differs.
+
+From then on, new exchanges are only in the database: there is no `raw/000142.req` for them, use
+`log export`. Never start a proxyfor older than this format in that folder. It would go on with the
+files and give ids a second time.
+
+To go back to files, stop the proxy and write them to a new folder:
+
+```sh
+mkdir -p ./files/raw
+proxyfor log -d ./proxy list -n 1000000000 > ./files/index.jsonl
+jq .id ./files/index.jsonl | xargs proxyfor log -d ./proxy export -o ./files/raw > /dev/null
+```
+
+Copy a SQLite log with `proxyfor log backup -o FILE`; `log -d FILE` reads the copy. Plain file
+copies of a database that a proxy is writing to can be incomplete.
+
+One background thread writes the log, so a slow disk does not slow down the proxied traffic. A normal
+stop (Ctrl-C, SIGTERM) loses nothing: open streams are stored as far as they came, and a request
+without a response is stored with an error. `kill -9` or a power cut does not damage the log, but
+costs the exchanges that were still waiting: usually none or a few.
+
+While another program locks the database or the disk is full, exchanges wait in memory and are
+written later; `proxyfor.log` says so. Once 128 MB wait, new in-scope requests are held back. After
+30 seconds they are answered with 503 and not sent, because they could not be logged.
 
 Response bodies are stored decoded (gzip/br/deflate/zstd removed), but the headers stay exactly as
 received. Failed CONNECT tunnels are logged too, for example when a client rejects the CA or pins
